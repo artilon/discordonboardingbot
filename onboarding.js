@@ -1054,7 +1054,7 @@ function buildPermanentMessage() {
       "Setting it for the first time **unlocks access to the rest of the Discord** — until then, you can only see this channel and Contact Us.\n\n" +
       "Click the button below, type your in-game username, and confirm it. " +
       "Double-check your spelling — no extra characters, no typos.\n\n" +
-      "**Changed your in-game name?** Come back to this channel and update your nickname again so it stays in sync."
+      "**Changed your in-game name?** Come back to this channel and update your nickname again. Your existing Rank XP and tenure follow your linked clan record. If the new name already has a separate record, contact staff to resolve it safely."
     );
 
   const row = new ActionRowBuilder().addComponents(
@@ -7384,6 +7384,33 @@ async function onStartButton(interaction) {
   await interaction.showModal(modal);
 }
 
+/** Rename the existing clan row, preserving every XP and tenure field. */
+async function moveClanXpOnRename(userId, newRsn, previousNickname) {
+  const supabase = getSupabase();
+  if (!supabase) throw new Error("Rank database is unavailable");
+  if (!userId || !newRsn) throw new Error("Missing rename identity");
+  const key = (name) => String(name || "").trim().toLowerCase();
+  const { data: rows, error } = await supabase.from("clan_members").select("*");
+  if (error) throw error;
+  if (!Array.isArray(rows)) throw new Error("Could not read clan members");
+  const linked = rows.filter((r) => String(r.user_id || "") === String(userId));
+  if (linked.length > 1) throw new Error("Multiple clan rows are linked to this member; staff review required");
+  const previous = rows.filter((r) => !r.user_id && key(r.rsn) === key(previousNickname) && key(previousNickname));
+  if (!linked.length && previous.length > 1) throw new Error("Ambiguous previous name; staff review required");
+  const mine = linked[0] || previous[0];
+  if (!mine) return; // New onboarding: no existing XP to preserve.
+  const clash = rows.find((r) => r.id !== mine.id && key(r.rsn) === key(newRsn));
+  // Never merge two rows through separate HTTP writes: a failure or retry
+  // could lose or duplicate XP. Existing duplicates need an atomic repair.
+  if (clash) throw new Error("The new name already has a clan row; staff review required");
+  if (mine.rsn === newRsn && String(mine.user_id || "") === String(userId)) return;
+  const { error: updateError } = await supabase.from("clan_members")
+    .update({ rsn: newRsn, user_id: String(userId), updated_at: new Date().toISOString() })
+    .eq("id", mine.id);
+  if (updateError) throw updateError;
+  console.log(`[Nickname] Renamed clan row ${mine.rsn} -> ${newRsn} (${userId})`);
+}
+
 async function onModalSubmit(interaction) {
   const result = validateRsn(interaction.fields.getTextInputValue(ID.INPUT));
   if (!result.ok) {
@@ -7443,12 +7470,14 @@ async function onConfirm2(interaction, encoded) {
   await interaction.deferUpdate();
 
   let member;
+  let previousNickname = null;
   try {
     member = await interaction.guild.members.fetch(interaction.user.id);
     // Re-check at the final step so the gate can't be skipped via an old confirmation message.
     if (!memberHasRole(member, CLAN_MEMBER_ROLE_ID)) {
       return interaction.editReply({ embeds: [notAllowedEmbed()], components: [] });
     }
+    previousNickname = member.nickname;
     await member.setNickname(result.name, "Onboarding — member set their in-game username");
   } catch (err) {
     console.error(`[Nickname] Failed for ${interaction.user.id}: ${err.message}`);
@@ -7464,6 +7493,16 @@ async function onConfirm2(interaction, encoded) {
       ],
       components: [],
     });
+  }
+
+  // Nickname is set — carry their clan XP over to the new name so a
+  // rename doesn't orphan it on the old row.
+  let xpSyncFailed = false;
+  try {
+    await moveClanXpOnRename(interaction.user.id, result.name, previousNickname);
+  } catch (e) {
+    xpSyncFailed = true;
+    console.error(`[Nickname] XP move failed for ${interaction.user.id}: ${e.message}`);
   }
 
   // Nickname is changed — give the OSRS role first, then remove Unverified
@@ -7489,7 +7528,8 @@ async function onConfirm2(interaction, encoded) {
           .setTitle("Nickname updated — role needs a staff member")
           .setDescription(
             `Your server nickname is now **${result.name}**, but I couldn't update your roles.\n\n` +
-            "Please ask a staff member for help."
+            "Please ask a staff member for help." +
+            (xpSyncFailed ? "\n\nYour Rank XP also needs staff review to link it to the new name." : "")
           ),
       ],
       components: [],
@@ -7501,7 +7541,8 @@ async function onConfirm2(interaction, encoded) {
       new EmbedBuilder()
         .setColor(COLOR.ok)
         .setTitle("Nickname updated")
-        .setDescription(`Your server nickname is now **${result.name}**.`),
+        .setDescription(`Your server nickname is now **${result.name}**.` +
+          (xpSyncFailed ? "\n\nYour Rank XP could not be linked to the new name. Please contact staff before uploading a new roster. Your existing XP has not been intentionally removed." : "")),
     ],
     components: [],
   });
@@ -10949,6 +10990,7 @@ module.exports = {
   validateRsn,
   encodeName,
   decodeName,
+  moveClanXpOnRename,
   handleMemberAdd,
   handleMemberUpdate,
   handleMemberRemove,
