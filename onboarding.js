@@ -6175,16 +6175,18 @@ async function importRosterRowsChecked(supabase, rows = []) {
   // never steal an exact-name row or claim the same member twice.
   const planned = new Map();
   const owners = new Set();
+  const review = new Set();
+  const skippedKeys = new Set();
   for (const [key] of uploadedByKey) {
     const exact = existingByKey.get(key);
     const linkedId = hmRsnToUserId.get(key);
     const linked = linkedId && existingByUserId.get(linkedId);
     if (exact && linked && exact.id !== linked.id) {
-      throw new Error(`Conflicting roster/account records for ${exact.rsn}; staff review required`);
+      review.add(exact.rsn); skippedKeys.add(key); continue;
     }
     const match = exact || linked;
     if (exact?.user_id && linkedId && String(exact.user_id) !== linkedId) {
-      throw new Error(`Conflicting Discord link for ${exact.rsn}; staff review required`);
+      review.add(exact.rsn); skippedKeys.add(key); continue;
     }
     if (match && owners.has(match.id)) throw new Error(`Multiple uploaded names resolve to ${match.rsn}; staff review required`);
     if (match) owners.add(match.id);
@@ -6194,10 +6196,13 @@ async function importRosterRowsChecked(supabase, rows = []) {
   const hasMissingMembers = (existingMembers || []).some((m) => m.active && !owners.has(m.id));
   // New names alongside missing names may be unlinked renames. Preserve XP
   // and defer departures until staff reconcile identities; never guess by date.
-  if (hasUnmatchedNames && hasMissingMembers) {
-    const missing = (existingMembers || []).filter((m) => m.active && !owners.has(m.id)).map((m) => m.rsn);
-    throw new Error(`Upload contains both new names and missing members (${missing.slice(0, 10).join(", ")}). Reconcile name changes or roster omissions before importing`);
+  const departuresDeferred = (hasUnmatchedNames && hasMissingMembers) || review.size > 0;
+  if (departuresDeferred) {
+    for (const m of existingMembers || []) {
+      if (m.active && !owners.has(m.id)) review.add(m.rsn);
+    }
   }
+  const deferredNames = [];
 
   const nowIso = new Date().toISOString();
   const added = [];
@@ -6212,6 +6217,11 @@ async function importRosterRowsChecked(supabase, rows = []) {
   for (const [key, uploaded] of uploadedByKey.entries()) {
     const linkedUserId = hmRsnToUserId.get(key) || null;
     const existing = planned.get(key);
+    // Leave unresolved names uninserted so retries cannot erase ambiguity.
+    if (skippedKeys.has(key) || (departuresDeferred && (!existing || String(existing.rsn || "").trim().toLowerCase() !== key))) {
+      deferredNames.push(uploaded.rsn);
+      continue;
+    }
 
     if (!existing) {
       await checked(supabase.from("clan_members").insert({
@@ -6270,7 +6280,7 @@ async function importRosterRowsChecked(supabase, rows = []) {
   // `uploadedByKey`, so this must check claimedIds rather than key-presence or
   // every rename would also get wrongly marked as having left.
   for (const existing of existingMembers || []) {
-    if (existing.active && !claimedIds.has(existing.id)) {
+    if (!departuresDeferred && existing.active && !claimedIds.has(existing.id)) {
       markedLeft.push(existing.rsn);
       await checked(supabase
         .from("clan_members")
@@ -6292,6 +6302,9 @@ async function importRosterRowsChecked(supabase, rows = []) {
     reactivated,
     renamed,
     markedLeft,
+    departuresDeferred,
+    deferredNames,
+    reviewNames: [...review],
   };
 }
 
@@ -7837,9 +7850,11 @@ function buildRosterUploadResultEmbed(result) {
 
   const embed = new EmbedBuilder()
     .setColor(COLOR.ok)
-    .setTitle("Clan Roster Uploaded & Synced")
+    .setTitle(result.departuresDeferred ? "Roster Partially Applied — Review Needed" : "Clan Roster Uploaded & Synced")
     .setDescription(
-      "Your clan member list has been imported to Supabase, tenure XP has been calculated, and the Growth Chart & Rank List have been updated!"
+      result.departuresDeferred
+        ? "Exact-name matches were updated. Ambiguous or unmatched names were deferred, and no missing members were marked left. No XP records were merged."
+        : "Your clan member list has been imported to Supabase. Rank sync and the Growth Chart & Rank List refresh have been requested."
     )
     .addFields(
       { name: "Active Members in Upload", value: `\`${result.totalUploaded}\``, inline: true },
@@ -7847,6 +7862,14 @@ function buildRosterUploadResultEmbed(result) {
       { name: "Members Marked Left", value: leftPreview, inline: true }
     );
 
+  if (result.departuresDeferred) {
+    const preview = (names) => (names || []).slice(0, 20).join(", ").slice(0, 1000) || "None";
+    embed.addFields(
+      { name: "Reactivated", value: preview(result.reactivated) },
+      { name: "Uploaded names deferred", value: preview(result.deferredNames) },
+      { name: "Existing records needing review", value: preview(result.reviewNames) }
+    );
+  }
   if (renamedList.length > 0) {
     // In-game name changes recognized via the member's linked Honour Marks
     // `/register` account — their existing tenure/XP row was updated in place,
@@ -7876,7 +7899,7 @@ async function onRosterUploadButton(interaction) {
     .setDescription(
       "Upload mode is active for the next **2 minutes**. Choose whichever method is easiest:\n\n" +
       `**Option 1 — Upload a \`.csv\` or \`.txt\` File (No Size Limit):**\n` +
-      "Uploads containing both new names and missing members are blocked for identity review. Resolve name changes or omissions first; the bot will not guess which records to merge.\n\n" +
+      "When new names and missing members need review, exact-name matches are updated, but unmatched names and departures are deferred. Resolve identities or omissions before retrying; the bot never guesses which records to merge.\n\n" +
       `• Drop your exported \`.csv\` or \`.txt\` file in this channel (or in a **DM to ${botMention}**, or use \`/upload-roster\`). No need to @-mention me.\n` +
       `• I will automatically import the file into Supabase, update the chart & rank list, and **delete your upload message immediately**.\n\n` +
       `**Option 2 — Paste Roster Text:**\n` +
@@ -7945,7 +7968,7 @@ async function onRosterModalSubmit(interaction) {
 
   const result = await importRosterRows(supabase, rows);
   pendingRosterUploads.delete(interaction.user.id);
-  await syncClanRanks();
+  if (result.ok) await syncClanRanks();
   return interaction.editReply({ embeds: [buildRosterUploadResultEmbed(result)] });
 }
 
@@ -7993,7 +8016,7 @@ async function onUploadRosterSlashCommand(interaction) {
 
   const result = await importRosterRows(supabase, rows);
   pendingRosterUploads.delete(interaction.user.id);
-  await syncClanRanks();
+  if (result.ok) await syncClanRanks();
   return interaction.editReply({ embeds: [buildRosterUploadResultEmbed(result)] });
 }
 
@@ -9344,14 +9367,14 @@ async function handleMessageCreate(message) {
       await message.reply({ embeds: [errEmbed] }).catch(() => {});
     } else if (message.channel?.isTextBased()) {
       const temp = await message.channel.send({ content: `<@${message.author.id}>`, embeds: [errEmbed] }).catch(() => null);
-      if (temp) setTimeout(() => temp.delete().catch(() => {}), 15000);
+      // Keep roster results visible until staff remove them.
     }
     return;
   }
 
   pendingRosterUploads.delete(message.author.id);
   const result = await importRosterRows(supabase, rows);
-  await syncClanRanks();
+  if (result.ok) await syncClanRanks();
 
   const summaryEmbed = buildRosterUploadResultEmbed(result);
   if (isDm) {
@@ -9360,7 +9383,7 @@ async function handleMessageCreate(message) {
     const temp = await message.channel
       .send({ content: `<@${message.author.id}>`, embeds: [summaryEmbed] })
       .catch(() => null);
-    if (temp) setTimeout(() => temp.delete().catch(() => {}), 15000);
+    // Keep roster results visible until staff remove them.
   }
 }
 

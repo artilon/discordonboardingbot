@@ -279,7 +279,7 @@ function makeFakeSupabase(tables) {
     const result2 = await bot.importRosterRows(fakeSupabase2, [{ rsn: "BrandNewPerson", joined_date: "2026-01-01" }]);
     check(
       "unlinked possible rename blocks departure processing",
-      !result2.ok && result2.markedLeft.length === 0
+      result2.ok && result2.departuresDeferred && result2.markedLeft.length === 0
     );
     check(
       "possible rename blocks insertion instead of orphaning XP",
@@ -348,7 +348,7 @@ function makeFakeSupabase(tables) {
       hm_members: makeTable({ select: async () => ({ data: [{ rsn: "Current", user_id: "u1" }], error: null }) }),
     });
     const result = await bot.importRosterRows(db, [{ rsn: "Current", joined_date: "2026-11-15" }]);
-    check("conflicting exact and linked records abort before writes", !result.ok && writes.length === 0);
+    check("conflicting exact and linked records deferred without writes", result.ok && result.departuresDeferred && writes.length === 0);
   }
   // Failed presence update must prevent all later departure writes.
   {
@@ -362,6 +362,33 @@ function makeFakeSupabase(tables) {
     }) });
     const result = await bot.importRosterRows(db, [{ rsn: "Present", joined_date: "2026-11-15" }]);
     check("write errors stop departure processing", !result.ok && writes.length === 1 && writes[0].eqVal === 1);
+  }
+
+  // Production regression: unknown arrivals + old missing names must not
+  // block reactivation of the three exact names present in the corrected CSV.
+  {
+    const members = [
+      ...["Bosh OG", "mewtantabish", "PhyntomKurse"].map((rsn, i) => ({
+        id: i + 1, rsn, active: false, joined_date: "2026-11-15", bonus_xp: 2100,
+        pending_alert_message_id: `alert-${i}`, pending_alert_type: "member_left",
+      })),
+      { id: 4, rsn: "THE BO5H", active: true, joined_date: "2026-11-15" },
+    ];
+    let inserts = 0;
+    const db = makeFakeSupabase({ clan_members: makeTable({
+      select: async () => ({ data: members.map(m => ({ ...m })), error: null }),
+      update: async ({ patch, eqVal }) => { Object.assign(members.find(m => m.id === eqVal), patch); return { error: null }; },
+      insert: async () => { inserts++; return { error: null }; },
+    }) });
+    const rows = ["Bosh OG", "mewtantabish", "PhyntomKurse", "New Arrival"].map(rsn => ({ rsn, joined_date: "2026-11-15" }));
+    const result = await bot.importRosterRows(db, rows);
+    check("partial import succeeds with departures deferred", result.ok && result.departuresDeferred);
+    check("all exact-name members reactivate", members.slice(0, 3).every(m => m.active));
+    check("XP and alert pointers preserved for cleanup", members.slice(0, 3).every(m => m.bonus_xp === 2100 && m.pending_alert_type === "member_left"));
+    check("ambiguous existing record untouched", members[3].active);
+    check("unknown arrival stays deferred", inserts === 0 && result.deferredNames.includes("New Arrival"));
+    const retry = await bot.importRosterRows(db, rows);
+    check("repeat cannot turn ambiguity into a departure", retry.departuresDeferred && retry.markedLeft.length === 0 && inserts === 0);
   }
 
   console.log(`\n[rank-sync-resilience-and-rename] ${passed} checks passed.`);
