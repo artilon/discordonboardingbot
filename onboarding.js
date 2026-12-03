@@ -6279,8 +6279,6 @@ async function importRosterRowsChecked(supabase, rows = []) {
           left_at: nowIso,
           left_logged: false,
           left_confirmed: false,
-          pending_alert_message_id: null,
-          pending_alert_type: null,
           updated_at: nowIso,
         })
         .eq("id", existing.id));
@@ -6317,9 +6315,37 @@ async function processRosterUpload(supabase) {
   return true;
 }
 
+// Clear Discord first, then the pointer. Permission/network failures retain
+// the pointer so the next sync retries instead of orphaning the alert.
+async function clearObsoleteStaffAlert(supabase, member) {
+  const id = member.pending_alert_message_id;
+  if (id) {
+    const channel = await getStaffAlertChannel();
+    if (!channel) throw new Error("Staff alert channel unavailable during cleanup");
+    try {
+      const message = await channel.messages.fetch(id);
+      if (message) await message.delete();
+    } catch (error) {
+      if (Number(error.code) !== 10008) throw error; // Unknown Message is already gone.
+    }
+  }
+  const { error } = await supabase.from("clan_members").update({
+    pending_alert_message_id: null,
+    pending_alert_type: null,
+    updated_at: new Date().toISOString(),
+  }).eq("id", member.id);
+  if (error) throw error;
+  member.pending_alert_message_id = null;
+  member.pending_alert_type = null;
+}
+
 async function ensureStaffAlertMessage(supabase, member, alertType, payload) {
   const alertChannel = await getStaffAlertChannel();
   if (!alertChannel) return null;
+
+  if (member.pending_alert_type && member.pending_alert_type !== alertType) {
+    await clearObsoleteStaffAlert(supabase, member);
+  }
 
   // If an alert message ID is already recorded for the same alert type, try updating/verifying it
   if (member.pending_alert_message_id && member.pending_alert_type === alertType) {
@@ -6582,6 +6608,9 @@ async function runOneRankSyncPass(supabase, asOfDate) {
 /** One member's slice of runOneRankSyncPass() — pulled out so it can be wrapped in its own try/catch. */
 async function processOneMemberRankSync(supabase, member, asOfDate) {
     if (member.active !== false) {
+      if (member.pending_alert_type === "member_left") {
+        await clearObsoleteStaffAlert(supabase, member);
+      }
       const parsedJoin = parseJoinedDate(member.joined_date);
       const effectiveJoinedDate =
         parsedJoin && parsedJoin.iso < CLAN_CREATION_DATE ? CLAN_CREATION_DATE : member.joined_date;
@@ -11034,6 +11063,7 @@ module.exports = {
   encodeName,
   decodeName,
   moveClanXpOnRename,
+  clearObsoleteStaffAlert,
   handleMemberAdd,
   handleMemberUpdate,
   handleMemberRemove,
