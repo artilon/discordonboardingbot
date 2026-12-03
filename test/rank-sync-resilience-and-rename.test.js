@@ -278,12 +278,12 @@ function makeFakeSupabase(tables) {
 
     const result2 = await bot.importRosterRows(fakeSupabase2, [{ rsn: "BrandNewPerson", joined_date: "2026-01-01" }]);
     check(
-      "with no Honour Marks link at all, an RSN not in the upload is still marked left (unchanged legacy behavior)",
-      result2.markedLeft.includes("StillOldName")
+      "unlinked possible rename blocks departure processing",
+      !result2.ok && result2.markedLeft.length === 0
     );
     check(
-      "with no Honour Marks link at all, a genuinely new RSN is still added fresh (unchanged legacy behavior)",
-      result2.added.includes("BrandNewPerson")
+      "possible rename blocks insertion instead of orphaning XP",
+      result2.added.length === 0
     );
 
     // 3c. Opportunistic backfill: an existing member has no user_id yet, but
@@ -327,11 +327,41 @@ function makeFakeSupabase(tables) {
       }),
     });
 
-    await bot.importRosterRows(fakeSupabase4, [{ rsn: "BrandNewOnMigrationlessDb", joined_date: "2026-01-01" }]);
+    await bot.importRosterRows(fakeSupabase4, [{ rsn: "NoMigrationYet", joined_date: "2026-01-01" }, { rsn: "BrandNewOnMigrationlessDb", joined_date: "2026-01-01" }]);
     check(
       "before the user_id migration runs, a new member's insert payload never references the column",
       inserts4.length === 1 && !Object.prototype.hasOwnProperty.call(inserts4[0], "user_id")
     );
+  }
+
+  // Stale HM registration cannot overwrite an exact roster identity.
+  {
+    const writes = [];
+    const db = makeFakeSupabase({
+      clan_members: makeTable({
+        select: async () => ({ data: [
+          { id: 1, rsn: "Old", user_id: "u1", active: true },
+          { id: 2, rsn: "Current", user_id: null, active: true },
+        ], error: null }),
+        update: async (q) => { writes.push(q); return { error: null }; },
+      }),
+      hm_members: makeTable({ select: async () => ({ data: [{ rsn: "Current", user_id: "u1" }], error: null }) }),
+    });
+    const result = await bot.importRosterRows(db, [{ rsn: "Current", joined_date: "2026-11-15" }]);
+    check("conflicting exact and linked records abort before writes", !result.ok && writes.length === 0);
+  }
+  // Failed presence update must prevent all later departure writes.
+  {
+    const writes = [];
+    const db = makeFakeSupabase({ clan_members: makeTable({
+      select: async () => ({ data: [
+        { id: 1, rsn: "Present", active: true, joined_date: "2026-11-14" },
+        { id: 2, rsn: "Missing", active: true, joined_date: "2026-11-14" },
+      ], error: null }),
+      update: async (q) => { writes.push(q); return { error: { message: "database unavailable" } }; },
+    }) });
+    const result = await bot.importRosterRows(db, [{ rsn: "Present", joined_date: "2026-11-15" }]);
+    check("write errors stop departure processing", !result.ok && writes.length === 1 && writes[0].eqVal === 1);
   }
 
   console.log(`\n[rank-sync-resilience-and-rename] ${passed} checks passed.`);

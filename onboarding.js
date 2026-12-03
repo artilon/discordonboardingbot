@@ -6084,6 +6084,20 @@ function parseRosterText(rawText) {
 }
 
 async function importRosterRows(supabase, rows = []) {
+  try {
+    return await importRosterRowsChecked(supabase, rows);
+  } catch (error) {
+    console.error("[RankSync] Roster import stopped:", error.message);
+    return { ok: false, error: `Roster import stopped: ${error.message}. No further departures were processed. Some earlier updates may have succeeded; resolve the error and retry.`, totalUploaded: 0, added: [], reactivated: [], renamed: [], markedLeft: [] };
+  }
+}
+
+async function importRosterRowsChecked(supabase, rows = []) {
+  const checked = async (query) => {
+    const result = await query;
+    if (result.error) throw new Error(result.error.message || String(result.error));
+    return result;
+  };
   if (!supabase || !rows || rows.length === 0) {
     return { ok: false, totalUploaded: 0, added: [], reactivated: [], renamed: [], markedLeft: [] };
   }
@@ -6157,6 +6171,34 @@ async function importRosterRows(supabase, rows = []) {
     /* hm_members may not exist yet (Honour Marks not set up) — degrade to RSN-only matching */
   }
 
+  // Resolve the complete upload before writing. A stale HM registration must
+  // never steal an exact-name row or claim the same member twice.
+  const planned = new Map();
+  const owners = new Set();
+  for (const [key] of uploadedByKey) {
+    const exact = existingByKey.get(key);
+    const linkedId = hmRsnToUserId.get(key);
+    const linked = linkedId && existingByUserId.get(linkedId);
+    if (exact && linked && exact.id !== linked.id) {
+      throw new Error(`Conflicting roster/account records for ${exact.rsn}; staff review required`);
+    }
+    const match = exact || linked;
+    if (exact?.user_id && linkedId && String(exact.user_id) !== linkedId) {
+      throw new Error(`Conflicting Discord link for ${exact.rsn}; staff review required`);
+    }
+    if (match && owners.has(match.id)) throw new Error(`Multiple uploaded names resolve to ${match.rsn}; staff review required`);
+    if (match) owners.add(match.id);
+    planned.set(key, match);
+  }
+  const hasUnmatchedNames = [...planned.values()].some((row) => !row);
+  const hasMissingMembers = (existingMembers || []).some((m) => m.active && !owners.has(m.id));
+  // New names alongside missing names may be unlinked renames. Preserve XP
+  // and defer departures until staff reconcile identities; never guess by date.
+  if (hasUnmatchedNames && hasMissingMembers) {
+    const missing = (existingMembers || []).filter((m) => m.active && !owners.has(m.id)).map((m) => m.rsn);
+    throw new Error(`Upload contains both new names and missing members (${missing.slice(0, 10).join(", ")}). Reconcile name changes or roster omissions before importing`);
+  }
+
   const nowIso = new Date().toISOString();
   const added = [];
   const reactivated = [];
@@ -6169,10 +6211,10 @@ async function importRosterRows(supabase, rows = []) {
   // falling back to a plain RSN match for members with no Honour Marks link.
   for (const [key, uploaded] of uploadedByKey.entries()) {
     const linkedUserId = hmRsnToUserId.get(key) || null;
-    const existing = (linkedUserId && existingByUserId.get(linkedUserId)) || existingByKey.get(key);
+    const existing = planned.get(key);
 
     if (!existing) {
-      await supabase.from("clan_members").insert({
+      await checked(supabase.from("clan_members").insert({
         rsn: uploaded.rsn,
         ...(supportsUserId ? { user_id: linkedUserId } : {}),
         joined_date: uploaded.joined_date,
@@ -6186,7 +6228,7 @@ async function importRosterRows(supabase, rows = []) {
         left_logged: false,
         left_confirmed: false,
         updated_at: nowIso,
-      });
+      }));
       added.push(uploaded.rsn);
       continue;
     }
@@ -6206,7 +6248,7 @@ async function importRosterRows(supabase, rows = []) {
     if (needsUpdate) {
       if (!existing.active) reactivated.push(uploaded.rsn);
       if (isRename) renamed.push(`${existing.rsn} \u2192 ${uploaded.rsn}`);
-      await supabase
+      await checked(supabase
         .from("clan_members")
         .update({
           rsn: uploaded.rsn,
@@ -6218,7 +6260,7 @@ async function importRosterRows(supabase, rows = []) {
           left_confirmed: false,
           updated_at: nowIso,
         })
-        .eq("id", existing.id);
+        .eq("id", existing.id));
     }
   }
 
@@ -6230,7 +6272,7 @@ async function importRosterRows(supabase, rows = []) {
   for (const existing of existingMembers || []) {
     if (existing.active && !claimedIds.has(existing.id)) {
       markedLeft.push(existing.rsn);
-      await supabase
+      await checked(supabase
         .from("clan_members")
         .update({
           active: false,
@@ -6241,7 +6283,7 @@ async function importRosterRows(supabase, rows = []) {
           pending_alert_type: null,
           updated_at: nowIso,
         })
-        .eq("id", existing.id);
+        .eq("id", existing.id));
     }
   }
 
@@ -6264,7 +6306,7 @@ async function processRosterUpload(supabase) {
   if (uploadErr || !uploads || uploads.length === 0) return false;
 
   const result = await importRosterRows(supabase, uploads);
-  if (!result.ok) return false;
+  if (!result.ok) throw new Error(result.error || "Roster import failed; rank sync paused");
 
   const uploadIds = uploads.map((u) => u.id).filter((id) => id !== undefined);
   if (uploadIds.length > 0) {
@@ -7805,6 +7847,7 @@ async function onRosterUploadButton(interaction) {
     .setDescription(
       "Upload mode is active for the next **2 minutes**. Choose whichever method is easiest:\n\n" +
       `**Option 1 — Upload a \`.csv\` or \`.txt\` File (No Size Limit):**\n` +
+      "Uploads containing both new names and missing members are blocked for identity review. Resolve name changes or omissions first; the bot will not guess which records to merge.\n\n" +
       `• Drop your exported \`.csv\` or \`.txt\` file in this channel (or in a **DM to ${botMention}**, or use \`/upload-roster\`). No need to @-mention me.\n` +
       `• I will automatically import the file into Supabase, update the chart & rank list, and **delete your upload message immediately**.\n\n` +
       `**Option 2 — Paste Roster Text:**\n` +
