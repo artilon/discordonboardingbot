@@ -7827,6 +7827,18 @@ function rosterUploadDeniedEmbed() {
     );
 }
 
+// Only a complete success is transient; review/error details stay readable.
+function scheduleRosterSuccessCleanup(result, removeMessage) {
+  if (!result?.ok || result.departuresDeferred) return null;
+  const timer = setTimeout(() => {
+    Promise.resolve().then(removeMessage).catch((error) =>
+      console.warn("[RosterUpload] Could not delete success confirmation:", error.message)
+    );
+  }, 15000);
+  timer.unref?.();
+  return timer;
+}
+
 function buildRosterUploadResultEmbed(result) {
   if (!result.ok) {
     return new EmbedBuilder()
@@ -7899,7 +7911,7 @@ async function onRosterUploadButton(interaction) {
     .setDescription(
       "Upload mode is active for the next **2 minutes**. Choose whichever method is easiest:\n\n" +
       `**Option 1 — Upload a \`.csv\` or \`.txt\` File (No Size Limit):**\n` +
-      "When new names and missing members need review, exact-name matches are updated, but unmatched names and departures are deferred. Resolve identities or omissions before retrying; the bot never guesses which records to merge.\n\n" +
+      "When new names and missing members need review, exact-name matches are updated, but unmatched names and departures are deferred. Resolve identities or omissions before retrying; the bot never guesses which records to merge. Fully successful confirmations disappear after 15 seconds; review and failure messages stay visible.\n\n" +
       `• Drop your exported \`.csv\` or \`.txt\` file in this channel (or in a **DM to ${botMention}**, or use \`/upload-roster\`). No need to @-mention me.\n` +
       `• I will automatically import the file into Supabase, update the chart & rank list, and **delete your upload message immediately**.\n\n` +
       `**Option 2 — Paste Roster Text:**\n` +
@@ -7969,7 +7981,9 @@ async function onRosterModalSubmit(interaction) {
   const result = await importRosterRows(supabase, rows);
   pendingRosterUploads.delete(interaction.user.id);
   if (result.ok) await syncClanRanks();
-  return interaction.editReply({ embeds: [buildRosterUploadResultEmbed(result)] });
+  const reply = await interaction.editReply({ embeds: [buildRosterUploadResultEmbed(result)] });
+  scheduleRosterSuccessCleanup(result, () => interaction.deleteReply());
+  return reply;
 }
 
 async function onUploadRosterSlashCommand(interaction) {
@@ -8017,7 +8031,9 @@ async function onUploadRosterSlashCommand(interaction) {
   const result = await importRosterRows(supabase, rows);
   pendingRosterUploads.delete(interaction.user.id);
   if (result.ok) await syncClanRanks();
-  return interaction.editReply({ embeds: [buildRosterUploadResultEmbed(result)] });
+  const reply = await interaction.editReply({ embeds: [buildRosterUploadResultEmbed(result)] });
+  scheduleRosterSuccessCleanup(result, () => interaction.deleteReply());
+  return reply;
 }
 
 // ================= RECRUITMENT DRIVE EVENT =================
@@ -9378,12 +9394,13 @@ async function handleMessageCreate(message) {
 
   const summaryEmbed = buildRosterUploadResultEmbed(result);
   if (isDm) {
-    await message.reply({ embeds: [summaryEmbed] }).catch(() => {});
+    const reply = await message.reply({ embeds: [summaryEmbed] }).catch(() => null);
+    if (reply) scheduleRosterSuccessCleanup(result, () => reply.delete());
   } else if (message.channel?.isTextBased()) {
     const temp = await message.channel
       .send({ content: `<@${message.author.id}>`, embeds: [summaryEmbed] })
       .catch(() => null);
-    // Keep roster results visible until staff remove them.
+    if (temp) scheduleRosterSuccessCleanup(result, () => temp.delete());
   }
 }
 
@@ -11087,6 +11104,7 @@ module.exports = {
   decodeName,
   moveClanXpOnRename,
   clearObsoleteStaffAlert,
+  scheduleRosterSuccessCleanup,
   handleMemberAdd,
   handleMemberUpdate,
   handleMemberRemove,
