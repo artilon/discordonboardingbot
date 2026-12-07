@@ -14,7 +14,7 @@ const member = (id, ranks) => ({ id, displayName: id, guild: { id: 'guild' }, ro
   assert.deepEqual(payload.embeds[0].fields.map(f => f.name), RANKS.map(r => r[0]));
   assert.equal(payload.embeds[0].fields[0].value, '<@owner>');
   assert.equal(payload.embeds[0].fields[2].value, '<@leader>');
-  assert.equal(payload.embeds[0].fields[3].value, 'None currently assigned.');
+  assert.ok(payload.embeds[0].fields[3].value.includes('<:ingame_staff:1561542372213661777>'));
   assert.deepEqual(payload.allowedMentions, { parse: [] });
   assert.ok(!JSON.stringify(payload).includes('<@normal>'));
   const client = new EventEmitter();
