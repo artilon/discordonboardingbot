@@ -1946,8 +1946,13 @@ async function handleCheck(interaction) {
   // (used to be capped at 1), so every one of them gets checked and shown,
   // not just a single team.
   let teamsShown = 0;
+  const teamErrors = [];
   for (const team of teams) {
-    const evaluated = await checkPartyQuest(team);
+    const evaluated = await checkPartyQuest(team).catch((error) => {
+      console.warn(`[PartyProgress] Quest ${team.id}: evaluation failed:`, error.message);
+      return { error: "Progress evaluation failed; please try again shortly." };
+    });
+    if (!evaluated?.progress) teamErrors.push(evaluated?.error || "Progress unavailable right now.");
     if (evaluated?.progress) {
       teamsShown += 1;
       embeds.push(
@@ -1984,7 +1989,7 @@ async function handleCheck(interaction) {
   if (teams.length && teamsShown < teams.length) {
     summary.push(
       `⚠️ ${teams.length - teamsShown} team quest${teams.length - teamsShown === 1 ? "" : "s"} couldn't be checked ` +
-      "right now — try again in a moment."
+      "right now.\n" + teamErrors.map((error) => `• ${error}`).join("\n").slice(0, 2500)
     );
   }
 

@@ -34,7 +34,7 @@ const snapshots = {};
 const jagexPath = require.resolve("../src/jagex");
 require.cache[jagexPath] = {
   id: jagexPath, filename: jagexPath, loaded: true,
-  exports: { ...realJagex, fetchHiscores: async (rsn) => snapshots[rsn] || null },
+  exports: { ...realJagex, fetchHiscores: async (rsn) => { if (snapshots[rsn] instanceof Error) throw snapshots[rsn]; return snapshots[rsn] || null; } },
 };
 
 const { checkPartyQuest } = require("../src/progress");
@@ -122,6 +122,22 @@ function registerMember(userId, rsn) {
     const part = result.progress.parts.find((p) => p.key === "zulrah");
     assert.strictEqual(part.gained, 10);
     assert.ok(result.finished);
+  });
+
+  await check("pool identifies unavailable player hiscores", async () => {
+    registerMember("unavailable", "MissingProfile");
+    const result = await checkPartyQuest({ id: 50, size: "pool", members: ["unavailable"] });
+    assert.match(result.error, /MissingProfile/);
+    assert.match(result.error, /<@unavailable>/);
+    assert.equal(result.progress, undefined);
+  });
+  await check("pool identifies thrown requests without claiming completion", async () => {
+    registerMember("timeout", "TimedOutProfile");
+    snapshots.TimedOutProfile = new Error("network timeout");
+    const result = await checkPartyQuest({ id: 51, size: "pool", members: ["timeout"] });
+    assert.match(result.error, /Hiscores request failed/);
+    assert.match(result.error, /TimedOutProfile/);
+    assert.equal(result.finished, undefined);
   });
 
   console.log(`\n${passed} checks passed.\n`);
