@@ -27,7 +27,8 @@ function buildDirectory(members, manual = []) {
         const role = index === 3 ? "staff" : "jrstaff";
         const emoji = index === 3 ? "<:ingame_staff:1561542372213661777>" : "<:ingame_jrstaff:1561542308233744434>";
         const names = manual.filter(m => m.rank === role).sort((a, b) => a.rsn.localeCompare(b.rsn));
-        value += `\n\n${emoji} **In-game only**\n` + (names.map(m => `\`${m.rsn}\``).join("\n") || "None currently assigned.");
+        const label = index === 3 ? "In Game Staff" : "In Game Jr. Staff";
+        value += `\n\n${emoji} **${label}**\n` + (names.map(m => `\`${m.rsn}\``).join("\n") || "None currently assigned.");
       }
       return { name, value, inline: false };
     }),

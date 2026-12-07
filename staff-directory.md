@@ -45,8 +45,9 @@ them to modify the directory. Replies are private and do not ping anyone.
 Changes request an immediate refresh; the five-minute refresh is also a fallback.
 
 The post uses the supplied Owner, Co-Owner, Leader, Staff and Jr Staff emojis.
-The supplied in-game-only emojis label manual entries inside the Staff and
-Jr Staff sections, preserving one post and the existing chain of command.
+The supplied in-game emojis label manual entries as **In Game Staff** and
+**In Game Jr. Staff** inside the respective Staff and Jr Staff sections,
+preserving one post and the existing chain of command.
 These commands never grant Discord roles or change clan XP. If a manually
 listed person later joins Discord and receives a Staff/Jr Staff role, remove
 their manual entry to avoid listing them twice; manual RSNs cannot reliably

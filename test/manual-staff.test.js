@@ -5,6 +5,9 @@ const { buildDirectory, handleManualStaffCommand, RANKS, MANUAL_COMMAND } = requ
   assert.ok(payload.embeds[0].fields[3].value.includes('`Offline One`'));
   assert.ok(payload.embeds[0].fields[4].value.includes('`Offline Two`'));
   assert.ok(payload.embeds[0].fields[4].value.includes('<:ingame_jrstaff:1561542308233744434>'));
+  assert.ok(payload.embeds[0].fields[3].value.includes('**In Game Staff**'));
+  assert.ok(payload.embeds[0].fields[4].value.includes('**In Game Jr. Staff**'));
+  assert.ok(!JSON.stringify(payload).includes('In-game only'));
   assert.equal(payload.embeds[0].fields.length, 5);
   assert.equal(MANUAL_COMMAND.options.length, 3);
   const state = [];
