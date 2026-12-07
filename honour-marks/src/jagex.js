@@ -136,11 +136,15 @@ function releaseSlot() {
 }
 
 function httpsGetJson(url, timeoutMs = 15000) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const req = https.get(url, { timeout: timeoutMs, headers: { "User-Agent": "OdinheimHonourMarks/1.0" } }, (res) => {
+      res.on("error", reject);
+      res.on("aborted", () => reject(new Error("Hiscores response aborted")));
       if (res.statusCode !== 200) {
         res.resume();
-        resolve(null);
+        const error = new Error(`Hiscores HTTP ${res.statusCode}`);
+        error.retryable = res.statusCode === 429 || res.statusCode >= 500;
+        reject(error);
         return;
       }
       const chunks = [];
@@ -149,12 +153,12 @@ function httpsGetJson(url, timeoutMs = 15000) {
         try {
           resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
         } catch {
-          resolve(null);
+          reject(new Error("Hiscores returned invalid JSON"));
         }
       });
     });
-    req.on("timeout", () => { req.destroy(); resolve(null); });
-    req.on("error", () => resolve(null));
+    req.on("timeout", () => { reject(new Error("Hiscores request timed out")); req.destroy(); });
+    req.on("error", reject);
   });
 }
 
@@ -181,18 +185,24 @@ async function fetchHiscores(rsn, { useCache = true } = {}) {
 
   await acquireSlot();
   try {
-    await new Promise((r) => setTimeout(r, REQUEST_DELAY_MS));
-    const data = await httpsGetJson(
-      `https://secure.runescape.com/m=hiscore_oldschool/index_lite.json?player=${encodeURIComponent(name)}`
-    );
-
-    // A private or newly-created profile returns no skills array. That is a
-    // real answer ("no data"), not an error — cache it briefly so we don't
-    // hammer Jagex re-checking a profile that won't resolve.
-    if (!data || !Array.isArray(data.skills)) {
-      cache.set(key, { at: Date.now(), snap: null });
-      return null;
+    let data;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await new Promise((r) => setTimeout(r, attempt ? 1000 : REQUEST_DELAY_MS));
+        data = await httpsGetJson(
+          `https://secure.runescape.com/m=hiscore_oldschool/index_lite.json?player=${encodeURIComponent(name)}`
+        );
+        if (!data || !Array.isArray(data.skills) || data.skills.length === 0) {
+          throw new Error("Hiscores returned no readable skills");
+        }
+        break;
+      } catch (error) {
+        console.warn(`[Hiscores] ${name}, attempt ${attempt + 1}/2: ${error.message}`);
+        if (error.retryable === false || attempt === 1) return null;
+      }
     }
+    // Cache only successful snapshots. Failures must not poison subsequent
+    // checks for a full minute, and never replace a valid saved baseline.
 
     const skills = {};
     for (const s of data.skills) {

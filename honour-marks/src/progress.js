@@ -171,9 +171,9 @@ async function checkPartyQuest(quest) {
       snap = await fetchHiscores(member.rsn);
     } catch (error) {
       console.warn(`[PartyProgress] Quest ${quest.id}, member ${uid} (${member.rsn}): hiscores request failed:`, error.message);
-      return { error: `Hiscores request failed for <@${uid}> (**${member.rsn}**). Try again shortly; if it persists, check their registered name.` };
+      return { error: `Hiscores request failed for <@${uid}> (**${member.rsn}**). Try again shortly; their saved quest baseline is unchanged.` };
     }
-    if (!snap) return { error: `No readable hiscores returned for <@${uid}> (**${member.rsn}**). Check their registered name and player hiscores.` };
+    if (!snap) return { error: `No readable hiscores returned for <@${uid}> (**${member.rsn}**). The lookup failed; this does not establish that their registered name is wrong. Try again shortly.` };
     perMember[uid] = { ...snap, _rsn: member.rsn };
   }
 
