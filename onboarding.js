@@ -6192,11 +6192,9 @@ async function importRosterRowsChecked(supabase, rows = []) {
     if (match) owners.add(match.id);
     planned.set(key, match);
   }
-  const hasUnmatchedNames = [...planned.values()].some((row) => !row);
-  const hasMissingMembers = (existingMembers || []).some((m) => m.active && !owners.has(m.id));
-  // New names alongside missing names may be unlinked renames. Preserve XP
-  // and defer departures until staff reconcile identities; never guess by date.
-  const departuresDeferred = (hasUnmatchedNames && hasMissingMembers) || review.size > 0;
+  // A full roster normally contains arrivals and departures together.
+  // Only actual identity conflicts defer processing, not ordinary turnover.
+  const departuresDeferred = review.size > 0;
   if (departuresDeferred) {
     for (const m of existingMembers || []) {
       if (m.active && !owners.has(m.id)) review.add(m.rsn);
@@ -7911,7 +7909,7 @@ async function onRosterUploadButton(interaction) {
     .setDescription(
       "Upload mode is active for the next **2 minutes**. Choose whichever method is easiest:\n\n" +
       `**Option 1 — Upload a \`.csv\` or \`.txt\` File (No Size Limit):**\n` +
-      "When new names and missing members need review, exact-name matches are updated, but unmatched names and departures are deferred. Resolve identities or omissions before retrying; the bot never guesses which records to merge. Fully successful confirmations disappear after 15 seconds; review and failure messages stay visible.\n\n" +
+      "Upload the complete current clan roster: new names are added, and missing members become inactive with XP history preserved for departure review. Linked name changes retain their existing record. Actual account conflicts require identity review; the bot never merges XP by guessing. Fully successful confirmations disappear after 15 seconds; review and failure messages stay visible.\n\n" +
       `• Drop your exported \`.csv\` or \`.txt\` file in this channel (or in a **DM to ${botMention}**, or use \`/upload-roster\`). No need to @-mention me.\n` +
       `• I will automatically import the file into Supabase, update the chart & rank list, and **delete your upload message immediately**.\n\n` +
       `**Option 2 — Paste Roster Text:**\n` +
@@ -10952,7 +10950,7 @@ function adoptCombinedAlertMessage(message) {
 // ================= WIRING =================
 client.once(Events.ClientReady, async () => {
   console.log(`[Heimdall] Logged in as ${client.user.tag}`);
-  require("./staff-directory").startStaffDirectory(client);
+  require("./staff-directory").startStaffDirectory(client, { getSupabase });
   try {
     await registerUploadRosterCommand();
   } catch (err) {

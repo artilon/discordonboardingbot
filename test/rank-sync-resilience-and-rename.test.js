@@ -278,12 +278,12 @@ function makeFakeSupabase(tables) {
 
     const result2 = await bot.importRosterRows(fakeSupabase2, [{ rsn: "BrandNewPerson", joined_date: "2026-01-01" }]);
     check(
-      "unlinked possible rename blocks departure processing",
-      result2.ok && result2.departuresDeferred && result2.markedLeft.length === 0
+      "ordinary missing member is marked left",
+      result2.ok && !result2.departuresDeferred && result2.markedLeft.includes("StillOldName")
     );
     check(
-      "possible rename blocks insertion instead of orphaning XP",
-      result2.added.length === 0
+      "ordinary new member is added even with a departure",
+      result2.added.includes("BrandNewPerson")
     );
 
     // 3c. Opportunistic backfill: an existing member has no user_id yet, but
@@ -378,17 +378,40 @@ function makeFakeSupabase(tables) {
     const db = makeFakeSupabase({ clan_members: makeTable({
       select: async () => ({ data: members.map(m => ({ ...m })), error: null }),
       update: async ({ patch, eqVal }) => { Object.assign(members.find(m => m.id === eqVal), patch); return { error: null }; },
-      insert: async () => { inserts++; return { error: null }; },
+      insert: async ({ row }) => { inserts++; members.push({ id: 100 + inserts, ...row }); return { error: null }; },
     }) });
     const rows = ["Bosh OG", "mewtantabish", "PhyntomKurse", "New Arrival"].map(rsn => ({ rsn, joined_date: "2026-11-15" }));
     const result = await bot.importRosterRows(db, rows);
-    check("partial import succeeds with departures deferred", result.ok && result.departuresDeferred);
+    check("normal turnover import succeeds without deferral", result.ok && !result.departuresDeferred);
     check("all exact-name members reactivate", members.slice(0, 3).every(m => m.active));
     check("XP and alert pointers preserved for cleanup", members.slice(0, 3).every(m => m.bonus_xp === 2100 && m.pending_alert_type === "member_left"));
-    check("ambiguous existing record untouched", members[3].active);
-    check("unknown arrival stays deferred", inserts === 0 && result.deferredNames.includes("New Arrival"));
+    check("absent old record becomes inactive", !members[3].active);
+    check("new arrival is added", inserts === 1 && result.added.includes("New Arrival"));
     const retry = await bot.importRosterRows(db, rows);
-    check("repeat cannot turn ambiguity into a departure", retry.departuresDeferred && retry.markedLeft.length === 0 && inserts === 0);
+    check("repeat does not duplicate arrivals or departures", !retry.departuresDeferred && retry.markedLeft.length === 0 && inserts === 1);
+  }
+
+  // Reported 39 -> 42 regression: 38 retained, four arrivals, one absent.
+  {
+    const members = Array.from({ length: 38 }, (_, i) => ({
+      id: i + 1, rsn: `Existing${i}`, user_id: null, active: true,
+      joined_date: "2026-11-15", bonus_xp: 100,
+    }));
+    members.push({ id: 39, rsn: "Randy K", active: true, user_id: null, joined_date: "2026-11-15", bonus_xp: 500 });
+    const db = makeFakeSupabase({ clan_members: makeTable({
+      select: async () => ({ data: members.map(m => ({ ...m })), error: null }),
+      insert: async ({ row }) => { members.push({ id: members.length + 1, ...row }); return { error: null }; },
+      update: async ({ patch, eqVal }) => { Object.assign(members.find(m => m.id === eqVal), patch); return { error: null }; },
+    }) });
+    const names = ["DH8", "m00tastic96", "mental cel", "spuff y"];
+    const rows = [...members.slice(0, 38).map(m => ({ rsn: m.rsn, joined_date: m.joined_date })),
+      ...names.map(rsn => ({ rsn, joined_date: "2026-12-01" }))];
+    const result = await bot.importRosterRows(db, rows);
+    check("four recent arrivals import without identity review", result.ok && !result.departuresDeferred && result.added.length === 4);
+    check("active chart input is exactly 42 members", members.filter(m => m.active).length === 42);
+    check("missing member goes to departure review without losing XP", !members[38].active && members[38].bonus_xp === 500 && members[38].left_confirmed === false);
+    const retry = await bot.importRosterRows(db, rows);
+    check("42-member reupload is idempotent", retry.added.length === 0 && retry.markedLeft.length === 0 && members.filter(m => m.active).length === 42);
   }
 
   console.log(`\n[rank-sync-resilience-and-rename] ${passed} checks passed.`);
