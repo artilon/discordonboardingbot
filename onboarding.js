@@ -10952,6 +10952,7 @@ function adoptCombinedAlertMessage(message) {
 // ================= WIRING =================
 client.once(Events.ClientReady, async () => {
   console.log(`[Heimdall] Logged in as ${client.user.tag}`);
+  require("./staff-directory").startStaffDirectory(client);
   try {
     await registerUploadRosterCommand();
   } catch (err) {
