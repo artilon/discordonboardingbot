@@ -158,12 +158,23 @@ async function checkPartyQuest(quest) {
 
   const perMember = {};
   for (const uid of quest.members) {
-    const member = await getMember(uid);
+    let member;
+    try {
+      member = await getMember(uid);
+    } catch (error) {
+      console.warn(`[PartyProgress] Quest ${quest.id}, member ${uid}: registration lookup failed:`, error.message);
+      return { error: `Couldn't read registration for <@${uid}>. Try again shortly.` };
+    }
     if (!member?.rsn) return { error: `<@${uid}> has no registered RSN.` };
-    const snap = await fetchHiscores(member.rsn);
-    if (!snap) return { error: `Couldn't read hiscores for **${member.rsn}**.` };
-    perMember[uid] = snap;
-    perMember[uid]._rsn = member.rsn;
+    let snap;
+    try {
+      snap = await fetchHiscores(member.rsn);
+    } catch (error) {
+      console.warn(`[PartyProgress] Quest ${quest.id}, member ${uid} (${member.rsn}): hiscores request failed:`, error.message);
+      return { error: `Hiscores request failed for <@${uid}> (**${member.rsn}**). Try again shortly; if it persists, check their registered name.` };
+    }
+    if (!snap) return { error: `No readable hiscores returned for <@${uid}> (**${member.rsn}**). Check their registered name and player hiscores.` };
+    perMember[uid] = { ...snap, _rsn: member.rsn };
   }
 
   // Team progress combines: everyone's gains are summed into one shared total.

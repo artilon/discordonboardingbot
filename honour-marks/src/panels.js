@@ -303,9 +303,12 @@ async function formatTeamQuestLine(q) {
   const sizeLabel = q.size === "pool" ? "Pool" : q.size;
   const head = `• **${sizeLabel}** • ${q.tree} • 🎯 **${targetLabels}** — ${membersMention}`;
 
-  const evaluated = await checkPartyQuest(q).catch(() => null);
+  const evaluated = await checkPartyQuest(q).catch((error) => {
+    console.warn(`[QuestBoard] Quest ${q.id}: progress evaluation failed:`, error.message);
+    return { error: "Progress evaluation failed; please try again shortly." };
+  });
   if (!evaluated || evaluated.error || !evaluated.progress) {
-    return `${head}\n   ┗ _progress unavailable right now_ • ends ${expiresAt}`;
+    return `${head}\n   ┗ ${evaluated?.error || "Progress unavailable right now."} • ends ${expiresAt}`;
   }
   const { progress } = evaluated;
   const bar = buildProgressBar(progress.totalPct / 100);
