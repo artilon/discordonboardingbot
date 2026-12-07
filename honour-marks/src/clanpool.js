@@ -1,5 +1,6 @@
 "use strict";
 const { getSupabase } = require("./db");
+const { notifyClanCompletion } = require("./alerts");
 const { fetchHiscores, bossKeys } = require("./jagex");
 const { BOSS_POOL, MINIGAME_BOSSES } = require("./quests");
 
@@ -194,7 +195,7 @@ async function completeClanQuest(guildId, quest) {
     target: quest.target,
     boost_kind: kind,
   });
-  await supabase.from("hm_clan_boost").upsert(
+  const boostWrite = await supabase.from("hm_clan_boost").upsert(
     {
       guild_id: guildId,
       kind,
@@ -205,6 +206,7 @@ async function completeClanQuest(guildId, quest) {
     { onConflict: "guild_id" }
   );
 
+  if (!boostWrite.error) void notifyClanCompletion(guildId, quest, { kind, expiresAt });
   return { kind, expiresAt };
 }
 

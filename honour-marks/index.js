@@ -61,6 +61,7 @@ const {
 const { buildOverwrites, overwriteContext } = require("./src/permissions");
 const bounties = require("./src/bounties");
 const { initLogger, logEvent } = require("./src/logger");
+const { initAlerts, notifyCompletion, handleAlertToggle } = require("./src/alerts");
 
 assertConfig();
 
@@ -68,6 +69,7 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
 });
 initLogger(client);
+initAlerts(client);
 
 // ── Commands ─────────────────────────────────────────────────────────────────
 const { commands } = require("./src/commands");
@@ -1066,6 +1068,8 @@ async function completeBountyAcceptance(bounty, acc, fraction, rewards) {
       { name: "Awarded", value: `${hm} HM + ${rankXp} Rank XP`, inline: true },
     ],
   });
+  await notifyCompletion({ guildId: bounty.guild_id, userId: acc.user_id,
+    eventKey: `bounty:${bounty.id}:${acc.user_id}`, name: `Bounty — ${bounty.title}`, hm, rankXp });
   // Completed bounties count toward active clan quests (they are
   // hiscores-backed, so matching clan quests advance on their next sync).
   return true;
@@ -3023,6 +3027,7 @@ async function routeInteraction(interaction) {
         case "hm_quest_start": return await handleQuestStart(interaction);
         case "hm_pool_start": return await handlePoolStart(interaction);
         case "hm_check": return await handleCheck(interaction);
+        case "hm_toggle_alerts": return await handleAlertToggle(interaction);
         case "hm_claim_role": return await handleClaimRole(interaction);
         case "hm_drop_role": return await handleDropRole(interaction);
         case "hm_register_open": return await handleRegisterOpen(interaction);

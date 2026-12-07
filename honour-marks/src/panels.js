@@ -583,6 +583,7 @@ function renderClaimPanel(setup = {}) {
       `exact in-game name — no slash commands needed.\n\n` +
       `**Change Tracked Account** — switched to a brand-new account? Move your Honour Marks and ` +
       `rank tracking to your new account name. Your old account is saved as a backup in case you ever swap back.\n\n` +
+      `**HM Alerts** — toggle <@&1579328918048084088> to receive Discord DMs after solo, party, pool and bounty payouts: quest, HM awarded, new HM balance, Rank XP awarded, and XP to your next rank (including queued XP). Clan completions announce their boost, with no direct HM/XP payout. Allow server-member DMs. Toggle again to stop.\n\n` +
       `_These channels are read-only. Everything you do happens through buttons on their panels._`
     )
     .setThumbnail(HM_ICON_URL)
@@ -609,6 +610,10 @@ function renderClaimPanel(setup = {}) {
       .setCustomId("hm_change_account")
       .setLabel("Change Tracked Account")
       .setEmoji("🔁")
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId("hm_toggle_alerts")
+      .setLabel("HM Alerts On / Off")
       .setStyle(ButtonStyle.Secondary)
   );
 
@@ -740,6 +745,7 @@ function buildGuideSections(setup = {}) {
         `${questsCh} (the quest board), ${shopCh} (the shop) and ${dbCh} (everyone's stats) — you can't see or ` +
         `use any of them beforehand. Changed your mind later? Press **✅ Drop Role** in that same channel any ` +
         `time; nothing you've earned is ever lost, it just hides the channels again until you claim it back.\n\n` +
+        `**Optional — HM Alerts.** Toggle **HM Alerts On / Off** in ${claimCh} for completion DMs with your rewards, HM balance and next-rank XP (including queued XP). Clan quests announce a boost, not a direct payout. Allow server DMs; toggle again to unsubscribe.\n\n` +
         `**Step 2 — Link your RuneScape account.** In ${claimCh}, press **📝 Register RuneScape Name** and type ` +
         `your exact in-game name into the popup (or type \`/register\` anywhere in the server if you prefer slash ` +
         `commands — both do the exact same thing). This is required and deliberately separate from your Discord ` +
