@@ -104,6 +104,7 @@ async function check(name, fn) { await fn(); passed++; console.log(`  ok - ${nam
     const panel = renderClaimPanel()[0];
     assert.equal(panel.components[0].components.length, 5);
     assert.equal(panel.components[0].components[4].data.custom_id, 'hm_toggle_alerts');
+    assert.equal(panel.components[0].components[4].data.label, "Receive DM's On/Off");
     assert.ok(panel.embed.data.description.length <= 4096);
   });
   await check('actual solo and pool payout paths send personal reward amounts', async () => {

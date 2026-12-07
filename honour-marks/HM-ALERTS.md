@@ -1,6 +1,6 @@
 # Optional quest-completion DMs
 
-The HM role pickup panel has an **HM Alerts On / Off** button. It toggles the
+The HM role pickup panel has an **Receive DM's On/Off** button. It toggles the
 existing Discord role `1579328918048084088` independently of the HM access role.
 Members may subscribe/unsubscribe at any time. The bot needs Manage Roles and
 its highest role must be above HM Alerts. The role must not be integration-managed.
