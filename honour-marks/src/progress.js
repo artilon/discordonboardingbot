@@ -7,6 +7,7 @@ const {
 const { getBoostMultiplier, isPrestiged, prestigeHmMultiplier, prestigeRankXpMultiplier } = require("./shop");
 const { getActiveClanBoost, clanBoostMultiplier } = require("./clanpool");
 const { logEvent } = require("./logger");
+const { notifyCompletion, questName } = require("./alerts");
 
 /**
  * Quest completion and expiry.
@@ -66,7 +67,7 @@ async function completeSoloQuest(quest, { guildId, userId, memberRsn }) {
   const hmMultiplier = prestigeHmMultiplier(prestiged) * clanBoostMultiplier(clanBoost, "hm_gain");
 
   const hm = Math.round((Number(quest.hm_reward) || 0) * hmMultiplier);
-  await creditHm({
+  const hmResult = await creditHm({
     guildId,
     userId,
     amount: hm,
@@ -115,6 +116,9 @@ async function completeSoloQuest(quest, { guildId, userId, memberRsn }) {
     ],
   });
 
+  if (hmResult.ok && xpResult.ok) await notifyCompletion({
+    guildId, userId, eventKey: `solo:${quest.id}`, name: questName(quest), hm, rankXp: xpResult.amount || 0,
+  });
   return { ok: true, hm, xp: xpResult.amount || 0 };
 }
 
@@ -239,6 +243,7 @@ async function completePartyQuest(quest, progress) {
   // 2-4x. A Clan Pool boost, if active, applies the same to everyone.
   const rankXpBreakdown = {};
   const hmBreakdown = {};
+  const notifications = [];
   const clanBoost = await getActiveClanBoost(quest.guild_id);
 
   for (const uid of quest.members) {
@@ -248,7 +253,7 @@ async function completePartyQuest(quest, progress) {
     const memberHm = Math.round(
       hm * prestigeHmMultiplier(prestiged) * clanBoostMultiplier(clanBoost, "hm_gain")
     );
-    await creditHm({
+    const hmResult = await creditHm({
       guildId: quest.guild_id,
       userId: uid,
       amount: memberHm,
@@ -277,6 +282,10 @@ async function completePartyQuest(quest, progress) {
     rankXpBreakdown[uid] = xpResult.amount || 0;
 
     await bumpCounts({ guildId: quest.guild_id, userId: uid, size: quest.size });
+    if (hmResult.ok && xpResult.ok) notifications.push({
+      guildId: quest.guild_id, userId: uid, eventKey: `party:${quest.id}:${uid}`,
+      name: questName(quest), hm: memberHm, rankXp: xpResult.amount || 0,
+    });
   }
 
   const totalRankXp = Object.values(rankXpBreakdown).reduce((sum, v) => sum + v, 0);
@@ -306,6 +315,8 @@ async function completePartyQuest(quest, progress) {
     ],
   });
 
+  // Pay every participant before attempting potentially slow Discord DMs.
+  for (const notification of notifications) await notifyCompletion(notification);
   return { ok: true, hm: totalHm };
 }
 
