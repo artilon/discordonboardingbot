@@ -7,7 +7,7 @@ baseline behavior are unchanged.
 - **Top 3 Most Trained Skills**: clan-wide XP gains by skill, excluding Hitpoints.
 - **Top 3 Most Killed Bosses**: clan-wide gains from the same PvM boss pool used
   by the existing boss highlight; raid/minigame highlights remain separate.
-- **Top 5 Slayers**: members ranked by combined Attack, Defence, Strength,
+- **Top 5 Combat Earners**: members ranked by combined Attack, Defence, Strength,
   Hitpoints, Magic, Ranged and Prayer XP gained. This label refers to combat XP,
   not the Slayer skill alone.
 - **Top 5 Skillers**: members ranked by XP gained in every other tracked skill,
@@ -15,7 +15,7 @@ baseline behavior are unchanged.
   excluded completely from this category.
 
 Existing overall XP, PvM, raid, Rank XP and HM leaderboards remain. Members may
-appear in both Slayers and Skillers if they trained both types of skills.
+appear in both Combat Earners and Skillers if they trained both types of skills.
 Positive gains only; ties sort by stored name. Fewer than three/five results
 are shown when insufficient qualifying progress exists. No baseline means no
 reported gains for that member yet. Member entries retain current server

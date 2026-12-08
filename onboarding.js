@@ -4085,10 +4085,10 @@ function buildWeeklyRecapEmbed(window, data) {
   const embed = new EmbedBuilder()
     .setColor(COLOR.gold)
     .setTitle("📊 Weekly Clan Recap")
-    .setDescription(`Highlights from the week ending **${dateLabel}** (Sunday 5:00 PM Central).\n\nSlayers: combined combat XP. Skillers: all other skill XP. Hitpoints is excluded only from the most-trained skill highlights.`)
+    .setDescription(`Highlights from the week ending **${dateLabel}** (Sunday 5:00 PM Central).\n\nCombat Earners: combined combat XP. Skillers: all other skill XP. Hitpoints is excluded only from the most-trained skill highlights.`)
     .addFields(
       { name: "🏆 Top 5 XP Gainers", value: formatLeaderboardLines(data.xpGainers, "XP"), inline: false },
-      { name: "⚔️ Top 5 Slayers", value: formatLeaderboardLines(data.slayers, "Combat XP"), inline: false },
+      { name: "⚔️ Top 5 Combat Earners", value: formatLeaderboardLines(data.slayers, "Combat XP"), inline: false },
       { name: "🛠️ Top 5 Skillers", value: formatLeaderboardLines(data.skillers, "Skilling XP"), inline: false },
       { name: "⚔️ Top 5 PvMers", value: formatLeaderboardLines(data.pvmers, "Kills"), inline: false },
       { name: "🛡️ Top 5 Raiders", value: formatLeaderboardLines(data.raiders, "Completions"), inline: false },
