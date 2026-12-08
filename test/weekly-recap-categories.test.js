@@ -31,7 +31,7 @@ const { createFakeSupabase } = require('../honour-marks/test/fake-supabase');
   assert.equal(result.data.mostTrainedSkills[0].amount, 300 * 21);
   assert.equal(result.data.mostKilledBosses[0].amount, 40 * 21);
   const fields = posted[0].embeds[0].data.fields;
-  assert.ok(fields.find(f => f.name.includes('Top 5 Slayers')).value.includes('Nick Player6'));
+  assert.ok(fields.find(f => f.name.includes('Top 5 Combat Earners')).value.includes('Nick Player6'));
   assert.ok(fields.find(f => f.name.includes('Top 5 Skillers')).value.includes('4,110'));
   assert.equal(fields.find(f => f.name.includes('Most Trained Skills')).value.split('\n').length, 3);
   assert.equal(fields.find(f => f.name.includes('Most Killed Bosses')).value.split('\n').length, 3);
