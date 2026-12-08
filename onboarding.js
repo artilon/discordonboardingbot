@@ -4072,31 +4072,37 @@ async function computeHonourMarksLeaderboard(supabase, window, nicknameByUserId)
   }
 }
 
+const RECAP_COMBAT_SKILLS = new Set(["Attack", "Defence", "Strength", "Hitpoints", "Magic", "Ranged", "Prayer"]);
+
+function formatClanHighlights(entries, unit, empty) {
+  return entries?.length
+    ? entries.map((entry, index) => `**${index + 1}. ${entry.name}** — +${entry.amount.toLocaleString()} ${unit} clan-wide`).join("\n")
+    : empty;
+}
+
 function buildWeeklyRecapEmbed(window, data) {
   const dateLabel = window.weekKey;
   const embed = new EmbedBuilder()
     .setColor(COLOR.gold)
     .setTitle("📊 Weekly Clan Recap")
-    .setDescription(`Highlights from the week ending **${dateLabel}** (Sunday 5:00 PM Central).`)
+    .setDescription(`Highlights from the week ending **${dateLabel}** (Sunday 5:00 PM Central).\n\nSlayers: combined combat XP. Skillers: all other skill XP. Hitpoints is excluded only from the most-trained skill highlights.`)
     .addFields(
       { name: "🏆 Top 5 XP Gainers", value: formatLeaderboardLines(data.xpGainers, "XP"), inline: false },
+      { name: "⚔️ Top 5 Slayers", value: formatLeaderboardLines(data.slayers, "Combat XP"), inline: false },
+      { name: "🛠️ Top 5 Skillers", value: formatLeaderboardLines(data.skillers, "Skilling XP"), inline: false },
       { name: "⚔️ Top 5 PvMers", value: formatLeaderboardLines(data.pvmers, "Kills"), inline: false },
       { name: "🛡️ Top 5 Raiders", value: formatLeaderboardLines(data.raiders, "Completions"), inline: false },
       { name: "📈 Top 5 Rank XP Earners", value: formatLeaderboardLines(data.rankXpEarners, "Rank XP"), inline: false },
       { name: "🪙 Top 5 Honour Marks Earners", value: formatLeaderboardLines(data.hmEarners, "Honour Marks"), inline: false },
       {
-        name: "💪 Most Trained Skill",
-        value: data.mostTrainedSkill
-          ? `**${data.mostTrainedSkill.name}** — +${data.mostTrainedSkill.amount.toLocaleString()} XP clan-wide`
-          : "*No skill XP was gained this week.*",
-        inline: true,
+        name: "💪 Top 3 Most Trained Skills",
+        value: formatClanHighlights(data.mostTrainedSkills, "XP", "*No skill XP was gained this week.*"),
+        inline: false,
       },
       {
-        name: "💀 Most Killed Boss",
-        value: data.mostKilledBoss
-          ? `**${data.mostKilledBoss.name}** — +${data.mostKilledBoss.amount.toLocaleString()} KC clan-wide`
-          : "*No boss kills were recorded this week.*",
-        inline: true,
+        name: "💀 Top 3 Most Killed Bosses",
+        value: formatClanHighlights(data.mostKilledBosses, "KC", "*No boss kills were recorded this week.*"),
+        inline: false,
       },
       {
         name: "🗿 Most Popular Raid",
@@ -4156,12 +4162,19 @@ function accumulateRecapGains(acc, rsn, prev, curr) {
   const prevActivities = prev.activities || {};
 
   let memberXpGained = 0;
+  let combatXpGained = 0;
+  let skillingXpGained = 0;
   for (const s of OSRS_SKILLS) {
     const gained = sumSkillGain(prevSkills, curr.skills, s.name);
     memberXpGained += gained; // Hitpoints XP still counts toward total XP gained.
+    if (RECAP_COMBAT_SKILLS.has(s.name)) combatXpGained += gained;
+    else skillingXpGained += gained;
     if (gained > 0 && s.name !== "Hitpoints") acc.skillTotals.set(s.name, (acc.skillTotals.get(s.name) || 0) + gained);
   }
   if (memberXpGained > 0) acc.xpGainers.push({ name: rsn, amount: memberXpGained });
+
+  if (combatXpGained > 0) acc.slayers.push({ name: rsn, amount: combatXpGained });
+  if (skillingXpGained > 0) acc.skillers.push({ name: rsn, amount: skillingXpGained });
 
   let memberPvmGained = 0;
   for (const b of PVM_BOSS_ENTRIES) {
@@ -4191,6 +4204,8 @@ function accumulateRecapGains(acc, rsn, prev, curr) {
 function newRecapAccumulator() {
   return {
     xpGainers: [],
+    slayers: [],
+    skillers: [],
     pvmers: [],
     raiders: [],
     rankXpEarners: [],
@@ -4299,10 +4314,14 @@ async function runWeeklyRecap(window, now = new Date()) {
 
   const data = {
     xpGainers: withNicknames(topN(acc.xpGainers, 5)),
+    slayers: withNicknames(topN(acc.slayers, 5)),
+    skillers: withNicknames(topN(acc.skillers, 5)),
     pvmers: withNicknames(topN(acc.pvmers, 5)),
     raiders: withNicknames(topN(acc.raiders, 5)),
     rankXpEarners: withNicknames(topN(acc.rankXpEarners, 5)),
     hmEarners,
+    mostTrainedSkills: topN(toEntryList(acc.skillTotals), 3),
+    mostKilledBosses: topN(toEntryList(acc.bossTotals), 3),
     mostTrainedSkill: pickTop1(acc.skillTotals),
     mostKilledBoss: pickTop1(acc.bossTotals),
     mostPopularRaid: pickTop1(acc.raidTotals),
@@ -4372,10 +4391,14 @@ async function repostWeeklyRecap(window) {
 
   const data = {
     xpGainers: withNicknames(topN(acc.xpGainers, 5)),
+    slayers: withNicknames(topN(acc.slayers, 5)),
+    skillers: withNicknames(topN(acc.skillers, 5)),
     pvmers: withNicknames(topN(acc.pvmers, 5)),
     raiders: withNicknames(topN(acc.raiders, 5)),
     rankXpEarners: withNicknames(topN(acc.rankXpEarners, 5)),
     hmEarners,
+    mostTrainedSkills: topN(toEntryList(acc.skillTotals), 3),
+    mostKilledBosses: topN(toEntryList(acc.bossTotals), 3),
     mostTrainedSkill: pickTop1(acc.skillTotals),
     mostKilledBoss: pickTop1(acc.bossTotals),
     mostPopularRaid: pickTop1(acc.raidTotals),
