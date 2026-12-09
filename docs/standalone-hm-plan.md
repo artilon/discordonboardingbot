@@ -51,6 +51,52 @@ stream alerts, roster tenure ladder or weekly recap in the HM-only package.
 Do not redesign existing bounty rewards during extraction. Any changed
 player-facing bounty behavior still needs examples and approval first.
 
+### Server-member HM administrator selection in `/setup`
+
+Required standalone setup feature: an **HM Admins** option opens a private
+Discord user-select member picker, so the operator selects existing members
+of the server running setup rather than copying IDs or choosing users from
+another server. Expose **Add HM Admins**, **Remove HM Admins**, and **View HM
+Admins** controls, with pagination if the saved list exceeds one selector.
+The removal picker must be restricted to currently delegated admins, or reject
+selections not in that list without changing anything else.
+
+- Only the server owner or a member with Discord Administrator permission may
+  manage delegations or change this security setting. Re-fetch and check those
+  permissions on every click, not only when opening setup. A delegated HM admin
+  cannot appoint or remove other admins unless separately authorized by their
+  Discord owner/Administrator status.
+- Bootstrap permission always remains with the current server owner and Discord
+  Administrators, so deleting a delegation cannot lock the server out. Do not
+  require a hardcoded operator identity, an Odinheim role, or an existing
+  delegated admin to perform first setup.
+- Before saving, fetch every selected ID from the interaction's own guild and
+  reject departed/non-member accounts and bots. Validate the complete selection
+  before writes; a failed validation must not partially grant access. Reject
+  DMs, cross-guild component reuse, and unauthorized/stale setup controls.
+- Save an idempotent delegation per `(guild_id, user_id)` in a dedicated
+  configuration table, with who granted it and when. Persist across restarts;
+  never store this authorization only in a message or in global user settings.
+- HM administration grants the bot's approved administrative operations only.
+  It does not grant Discord Administrator, Manage Roles, channel permissions,
+  force-completion of arbitrary quests, or access to another guild. Define and
+  test the administrative command/action permission matrix before enabling it;
+  especially sensitive operations stay owner/Discord-Administrator restricted
+  unless explicitly approved. Discord permissions can still prevent bot actions.
+- Re-fetch server membership for delegated-admin commands; leaving the server
+  invalidates and removes that guild's delegation. Rejoining requires a fresh
+  grant. Other guild delegations for that user remain untouched.
+- Report additions/removals privately and audit actor, target and guild without
+  public pings. Explicit confirmation shows the chosen members before grants
+  or removals are committed; final confirmation revalidates authorization and
+  targets. No password/token entry is part of this feature.
+
+Example flow: `/setup` → **HM Admins** → **Add HM Admins** → select server
+members → review selected members → **Confirm** → save → private result.
+Removing access follows the same review/confirmation flow. This is a required
+part of the standalone implementation, not a modification to Odinheim's
+current `/setup` behavior in this planning PR.
+
 ### Rank mode contract
 
 - `disabled` is the default. No query/write to clan_members or pending_rank_xp,
@@ -100,7 +146,9 @@ convert disabled XP effects into extra HM or alter Odinheim's economy.
 
 Create the standalone package in a separate directory, with Node 22+, lockfile,
 neutral configuration, example env, no secrets, clean SQL installation and
-operator README. Add startup validation and a migration version check.
+operator README. Add startup validation and a migration version check. Include
+the server-member HM administrator picker, persistent delegation table and
+owner/Discord-Administrator bootstrap described above.
 
 Exit: boots against a fresh test database/application, completes setup in a
 test guild, and makes no request to Odinheim IDs/assets/database by default.
@@ -151,6 +199,13 @@ this first release and needs a separate operating/capacity plan.
 - Two guilds, same user, separate registrations/shops/quests/DM subscriptions.
 - Cross-guild malicious/stale IDs denied before mutation; role change rechecked.
 - Role pickup/drop, alert toggle, setup failure and channel deletion recovery.
+- HM admin picker lists/selects only the setup guild's members; add/remove/list
+  persist through restart; repeated grants do not duplicate; non-member and bot
+  selections fail without partial grants; final confirmation rechecks the actor.
+- Delegated HM admins cannot delegate; owner/Discord Administrators retain
+  bootstrap access; leaving revokes delegation and rejoining does not restore it;
+  the same user in another guild gains no authority there. Test forged component
+  IDs, DMs, revoked permissions, and unauthorized removals.
 - Solo, pool/party, bounty and clan completions; cancellations/expiry; no payout
   duplication after retries, concurrency, interruption or delivery failures.
 - Hiscores timeout/404/429/invalid data; preserve baselines and accurate errors.
