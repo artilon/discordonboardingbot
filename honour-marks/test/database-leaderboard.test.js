@@ -77,8 +77,8 @@ async function main() {
   check("BigSpender (highest balance, lowest earned) is ranked LAST at #3", desc.includes("#3 — BigSpender"));
 
   check("each line still shows HM earned", desc.includes("90,000") && desc.includes("earned"));
-  check("each line still shows HM held (balance)", desc.includes("5,000") && desc.includes("held"));
-  check("each line still shows the quest-type breakdown", /Quests `\d+`.*D `\d+`.*W `\d+`.*M `\d+`/.test(desc));
+  check("each line still shows HM held (balance)", desc.includes("5,000") && desc.includes("Balance:"));
+  check("each line still shows the quest-type breakdown", /Solo: Daily \d+ · Weekly \d+ · Monthly \d+/.test(desc));
   check("header explicitly states the ranking rule", /Ranked by total HM earned/i.test(desc));
 
   // ---- Rank numbers must keep counting across pages, not reset per page ----

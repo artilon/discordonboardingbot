@@ -83,6 +83,26 @@ function chunkLines(lines, header = "", budget = DESC_BUDGET) {
   return chunks;
 }
 
+const boardPages = new Map();
+function moveBoardPage(guildId, panelKey, direction) {
+  const key = `${guildId}:${panelKey}`;
+  boardPages.set(key, Math.max(0, (boardPages.get(key) || 0) + direction));
+}
+function paginateBlocks(blocks, header = "") {
+  const pages = [];
+  for (let i = 0; i < blocks.length; i += 10) {
+    pages.push(...chunkLines(blocks.slice(i, i + 10), header));
+  }
+  return pages.length ? pages : [[]];
+}
+function navigation(panelKey, index, count) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`hm_board:${panelKey}:prev`).setLabel("Previous").setStyle(ButtonStyle.Secondary).setDisabled(index === 0),
+    new ButtonBuilder().setCustomId(`hm_board:${panelKey}:label`).setLabel(`Page ${index + 1} of ${count}`).setStyle(ButtonStyle.Secondary).setDisabled(true),
+    new ButtonBuilder().setCustomId(`hm_board:${panelKey}:next`).setLabel("Next").setStyle(ButtonStyle.Secondary).setDisabled(index >= count - 1)
+  );
+}
+
 function buildPanelComponents(panelKey, pageIndex, pageCount) {
   const rows = [];
 
@@ -126,6 +146,8 @@ function buildPanelComponents(panelKey, pageIndex, pageCount) {
  * order and adds the rank number, it's still the same underlying record.
  * Reads the `hm_member_totals` view so the numbers can't drift from the ledger.
  */
+const CLAN_RANK_EMOJI = {"Bronze": "<:bronze:1561542018038104135>", "Steel": "<:steel:1561542523946537030>", "Black": "<:black:1561542000799649894>", "Mithril": "<:mithril:1561542215031988234>", "Adamant": "<:adamant:1561541980402618510>", "Rune": "<:rune:1561542461183102996>", "Dragon": "<:dragon:1561542060631130204>", "Sapphire": "<:sapphire:1561542479465943132>", "Emerald": "<:emerald:1561542095075024896>", "Ruby": "<:ruby:1561542439272063056>", "Diamond": "<:diamond:1561542040876228792>", "Dragonstone": "<:dragonstone:1561542078612246598>", "Onyx": "<:onyx:1561542393709199470>", "Zenyte": "<:zenyte:1561542547799674910>", "Legacy": "<:legacy:1561542158346100776>"};
+
 async function renderDatabase(guildId) {
   const supabase = getSupabase();
   if (!supabase) return [emptyPage("🏆 Honour Marks Leaderboard", "Database unavailable.")];
@@ -151,6 +173,14 @@ async function renderDatabase(guildId) {
   }
 
   const prestiged = await getPrestigedSet(rows.map((r) => r.user_id));
+  const { data: clanRows, error: rankError } = await supabase.from("clan_members").select("rsn,user_id,confirmed_rank,active");
+  if (rankError) console.warn("[HMLeaderboard] Rank lookup failed:", rankError.message);
+  const rankEmoji = (row) => {
+    const active = (clanRows || []).filter(m => m.active !== false);
+    const linked = active.filter(m => m.user_id && String(m.user_id) === String(row.user_id));
+    const matches = linked.length ? linked : active.filter(m => !m.user_id && String(m.rsn || "").toLowerCase() === row.rsn.toLowerCase());
+    return matches.length === 1 ? (CLAN_RANK_EMOJI[matches[0].confirmed_rank] || "") : "";
+  };
 
   // Rank numbers are assigned here, before chunking into pages, so they
   // keep counting up correctly across page boundaries (#1 on page 1, but
@@ -160,11 +190,11 @@ async function renderDatabase(guildId) {
       (Number(r.solo_monthly) || 0) + (Number(r.duo) || 0) + (Number(r.trio) || 0) + (Number(r.quad) || 0);
     const prestigeTag = prestiged.has(r.user_id) ? ` ${PRESTIGE_EMOJI}` : "";
     return (
-      `**#${i + 1} — ${r.rsn}**${prestigeTag} — ${HM_EMOJI} \`${(Number(r.total_earned) || 0).toLocaleString()}\` earned • ` +
-      `\`${(Number(r.balance) || 0).toLocaleString()}\` held\n` +
-      `┗ Quests \`${total}\` • D \`${r.solo_daily || 0}\` · W \`${r.solo_weekly || 0}\` · M \`${r.solo_monthly || 0}\` · ` +
-      `Duo \`${r.duo || 0}\` · Trio \`${r.trio || 0}\` · Quad \`${r.quad || 0}\` · Pool \`${r.pool || 0}\` · ` +
-      `Bounty \`${r.bounty || 0}\``
+      `**#${i + 1} — ${rankEmoji(r) ? `${rankEmoji(r)} ` : ""}${r.rsn}**${prestigeTag}\n` +
+      `Earned: **${(Number(r.total_earned) || 0).toLocaleString()} HM** • Balance: **${(Number(r.balance) || 0).toLocaleString()} HM**\n` +
+      `Solo: Daily ${r.solo_daily || 0} · Weekly ${r.solo_weekly || 0} · Monthly ${r.solo_monthly || 0}\n` +
+      `Group: Pool ${r.pool || 0} · Duo ${r.duo || 0} · Trio ${r.trio || 0} · Quad ${r.quad || 0}\n` +
+      `Bounties: ${r.bounty || 0}\n`
     );
   });
 
@@ -179,9 +209,9 @@ async function renderDatabase(guildId) {
   const header =
     `**Members:** \`${rows.length}\` • **HM in circulation:** \`${totalHm.toLocaleString()}\` • ` +
     `**Quests completed:** \`${totalQuests}\` • **Bounties completed:** \`${totalBounties}\`\n` +
-    `Ranked by total HM earned — most earned at the top.\n\n`;
+    `Ranked by total HM earned — most earned at the top. Rank emoji = confirmed clan rank. Use Previous/Next; at most 10 names per page.\n\n`;
 
-  const chunks = chunkLines(lines, header);
+  const chunks = paginateBlocks(lines, header);
 
   return chunks.map((chunk, i) => {
     const embed = new EmbedBuilder()
@@ -194,7 +224,7 @@ async function renderDatabase(guildId) {
     // Banner only on page 1 — repeating a big image on every "cont'd" page
     // would just push the actual member rows further down each time.
     if (i === 0) embed.setImage(MIMIR_SHOP_BANNER_URL);
-    return { embed, components: [] };
+    return { embed, components: [], paged: true };
   });
 }
 
@@ -267,12 +297,12 @@ async function formatSoloQuestGroup(userId, quests) {
   const member = await getMember(userId).catch(() => null);
   const snap = member?.rsn ? await fetchHiscores(member.rsn).catch(() => null) : null;
 
-  const lines = [`• <@${userId}>${prestigeTag}`];
+  const lines = [`**${member?.display_name || member?.rsn || "Member"}** — <@${userId}>${prestigeTag}`];
   for (const q of quests) {
     const targetLabels = targetLabelsFromTargets(q.targets).join(", ") || "?";
     const expiresAt = `<t:${Math.floor(new Date(q.expires_at).getTime() / 1000)}:R>`;
     const typeLabel = q.quest_type.charAt(0).toUpperCase() + q.quest_type.slice(1);
-    lines.push(`   • ${typeLabel} • ${q.tree} • 🎯 **${targetLabels}**`);
+    lines.push(`**${typeLabel} — ${q.tree}**\n${targetLabels}`);
 
     if (!member?.rsn) {
       lines.push(`      ┗ _not registered — progress unavailable_ • ends ${expiresAt}`);
@@ -284,7 +314,7 @@ async function formatSoloQuestGroup(userId, quests) {
     }
     const progress = diffProgress(q.baseline, snap, q.targets);
     const bar = buildProgressBar(progress.totalPct / 100);
-    lines.push(`      ┗ ${bar} **${Math.floor(progress.totalPct)}%** • ${formatProgressParts(progress.parts)} • ends ${expiresAt}`);
+    lines.push(`${formatProgressParts(progress.parts).split(" • ").join("\n")}\n${bar} **${Math.floor(progress.totalPct)}%** • ends ${expiresAt}\n`);
   }
   return lines.join("\n");
 }
@@ -301,7 +331,7 @@ async function formatTeamQuestLine(q) {
   const prestiged = await getPrestigedSet(q.members).catch(() => new Set());
   const membersMention = q.members.map((m) => `<@${m}>${prestiged.has(m) ? ` ${PRESTIGE_EMOJI}` : ""}`).join(", ");
   const sizeLabel = q.size === "pool" ? "Pool" : q.size;
-  const head = `• **${sizeLabel}** • ${q.tree} • 🎯 **${targetLabels}** — ${membersMention}`;
+  const head = `**${sizeLabel} — ${q.tree}**\n${targetLabels}\n**Members**\n${membersMention.split(", ").join("\n")}`;
 
   const evaluated = await checkPartyQuest(q).catch((error) => {
     console.warn(`[QuestBoard] Quest ${q.id}: progress evaluation failed:`, error.message);
@@ -312,7 +342,7 @@ async function formatTeamQuestLine(q) {
   }
   const { progress } = evaluated;
   const bar = buildProgressBar(progress.totalPct / 100);
-  return `${head}\n   ┗ Team progress: ${bar} **${Math.floor(progress.totalPct)}%** • ${formatProgressParts(progress.parts)} • ends ${expiresAt}`;
+  return `${head}\n\n${formatProgressParts(progress.parts).split(" • ").join("\n")}\nTeam progress: ${bar} **${Math.floor(progress.totalPct)}%** • ends ${expiresAt}\n`;
 }
 
 async function renderQuestBoard(guildId, setup = {}) {
@@ -332,40 +362,32 @@ async function renderQuestBoard(guildId, setup = {}) {
     .eq("guild_id", guildId)
     .order("expires_at", { ascending: true });
 
-  const lines = [];
-
-  if (activeQuests?.length) {
-    lines.push("**Solo Quests In Progress**");
-    // Grouped by owner (Daily/Weekly/Monthly kept together, in that order)
-    // instead of one flat list of every quest from every member sorted only
-    // by whichever expires soonest — that used to scatter one person's own
-    // quests apart from each other.
-    const groups = groupSoloQuestsByUser(activeQuests);
-    for (const [userId, quests] of groups.slice(0, 25)) {
-      lines.push(await formatSoloQuestGroup(userId, quests));
+  const soloBlocks = [];
+  const groups = groupSoloQuestsByUser(activeQuests || []);
+  const namedGroups = await Promise.all(groups.map(async ([uid, quests]) => {
+    const member = await getMember(uid).catch(() => null);
+    return { uid, quests, name: member?.display_name || member?.rsn || uid };
+  }));
+  namedGroups.sort((a, b) => a.name.localeCompare(b.name) || a.uid.localeCompare(b.uid));
+  for (const group of namedGroups) soloBlocks.push(await formatSoloQuestGroup(group.uid, group.quests));
+  const poolBlocks = [];
+  for (const quest of activeTeams || []) {
+    const rendered = await formatTeamQuestLine(quest);
+    const mentions = rendered.split("**Members**\n")[1]?.split("\n\n")[0];
+    const memberLines = mentions?.split("\n").filter(line => line.includes("<@")) || [];
+    if (memberLines.length <= 10) poolBlocks.push(rendered);
+    else {
+      // Repeat the shared quest details while showing only ten participants.
+      for (let i = 0; i < memberLines.length; i += 10) {
+        poolBlocks.push(rendered.replace(memberLines.join("\n"), memberLines.slice(i, i + 10).join("\n")));
+      }
     }
-    if (groups.length > 25) lines.push(`_…and ${groups.length - 25} more member(s)_`);
-    lines.push("");
   }
-
-  if (activeTeams?.length) {
-    lines.push("**Pool Quests In Progress**");
-    for (const q of activeTeams.slice(0, 15)) {
-      lines.push(await formatTeamQuestLine(q));
-    }
-    if (activeTeams.length > 15) lines.push(`_…and ${activeTeams.length - 15} more_`);
-    lines.push("");
-  }
-
-  if (!lines.length) {
-    lines.push("_No quests in progress right now._ Press **Start a Solo Quest** to begin.");
-  }
-
-  const header =
-    `Earn ${HM_EMOJI} **Honour Marks** by completing tasks, then spend them in ${shopCh}.\n` +
-    `Every completed quest also awards a small amount of **Rank XP**.\n\n`;
-
-  const chunks = chunkLines(lines, header);
+  const header = `Earn ${HM_EMOJI} **Honour Marks** and Rank XP from quests. Spend HM in ${shopCh}.\nNames are alphabetical; Daily → Weekly → Monthly stay together. Use Previous/Next for more.\n\n`;
+  const chunks = [];
+  if (soloBlocks.length) chunks.push(...paginateBlocks(soloBlocks, header).map(blocks => ["**Solo Quests In Progress**", ...blocks]));
+  if (poolBlocks.length) chunks.push(...poolBlocks.map(block => ["**Pool Quests In Progress**", block]));
+  if (!chunks.length) chunks.push(["_No quests in progress right now._ Press **Start a Solo Quest** to begin."]);
 
   // Join select for active pool quests (open to everyone — no fixed team).
   const poolQuests = (activeTeams || []).filter((q) => q.size === "pool");
@@ -400,7 +422,7 @@ async function renderQuestBoard(guildId, setup = {}) {
     if (i === 0) embed.setImage(MIMIR_SHOP_BANNER_URL);
     const components = buildPanelComponents("quest_board", i, chunks.length);
     if (i === 0 && joinRow) components.push(joinRow);
-    return { embed, components };
+    return { embed, components, paged: true };
   });
 }
 
@@ -735,6 +757,7 @@ function buildGuideSections(setup = {}) {
         `10. Weighted Skill Rolls • 11. Shop: Boosts • 12. Shop: Consumables • 13. Your Inventory • ` +
         `14. The Clan Pool (Monthly Clan-Wide Quest) • 15. How This Affects Your Clan Rank • ` +
         `16. Commands & Where To Look Things Up • 17. Troubleshooting & FAQ.\n\n` +
+        `**Finding members:** The HM leaderboard and quest board show up to 10 names per page with Previous/Next buttons. These public pages are shared. Solo names are alphabetical, with Daily/Weekly/Monthly together; pool participant lists continue on separate pages. Leaderboard rank emojis show confirmed clan rank, not lifetime HM position.\n\n` +
         `If you only read one more page right now, make it the next one.`,
     },
     {
@@ -1453,6 +1476,16 @@ async function syncPanel(guildId, channel, panelKey, pages) {
   const supabase = getSupabase();
   if (!supabase || !channel) return { edited: 0, posted: 0, deleted: 0 };
 
+  if (["database", "quest_board"].includes(panelKey) && pages[0]?.paged) {
+    const key = `${guildId}:${panelKey}`;
+    const index = Math.min(boardPages.get(key) || 0, pages.length - 1);
+    boardPages.set(key, index);
+    const page = pages[index];
+    // Quest actions and pool join controls remain accessible on every page.
+    const actions = panelKey === "quest_board" ? pages[0].components : [];
+    pages = [{ ...page, components: [...actions, navigation(panelKey, index, pages.length)] }];
+  }
+
   const ledger = await getPanelLedger(guildId, panelKey);
   const byIndex = new Map(ledger.map((r) => [r.page_index, r]));
 
@@ -1529,7 +1562,7 @@ async function syncPanel(guildId, channel, panelKey, pages) {
 
 module.exports = {
   COLOR, HM_EMOJI, DESC_BUDGET,
-  chunkLines, buildPanelComponents,
+  chunkLines, buildPanelComponents, moveBoardPage, paginateBlocks, navigation,
   renderClaimPanel, renderGuide, renderGuidePage, buildGuideSections,
   GUIDE_MENU_SELECT_ID, GUIDE_PAGE_SELECT_ID,
   renderDatabase, renderQuestBoard, renderShop, renderOpenTeams, renderClanPool, emptyPage,
