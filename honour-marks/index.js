@@ -52,7 +52,7 @@ const {
   COLOR, HM_EMOJI,
   renderClaimPanel, renderGuide, renderGuidePage, GUIDE_MENU_SELECT_ID, GUIDE_PAGE_SELECT_ID,
   renderDatabase, renderQuestBoard, renderShop, renderOpenTeams, renderClanPool, syncPanel, emptyPage,
-  getPanelLedger,
+  getPanelLedger, moveBoardPage,
 } = require("./src/panels");
 const {
   readSetup, bindGuild, createStructure, verifyBindings, seedDefaults,
@@ -3015,6 +3015,14 @@ async function routeInteraction(interaction) {
       if (btnId.startsWith("hm_force_complete_confirm:")) {
         const [, type, questId] = btnId.split(":");
         return await handleForceCompleteConfirm(interaction, type, questId);
+      }
+
+      if (/^hm_board:(database|quest_board):(prev|next)$/.test(interaction.customId)) {
+        const [, panelKey, direction] = interaction.customId.split(":");
+        await interaction.deferUpdate();
+        moveBoardPage(interaction.guildId, panelKey, direction === "next" ? 1 : -1);
+        await refreshPanels(interaction.guildId);
+        return;
       }
 
       switch (interaction.customId) {
