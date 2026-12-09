@@ -121,6 +121,7 @@ const BOSS_NPCS = [
 
 // Bosses eligible for named/triple contracts. High-end / storyline bosses
 // that should never be assigned are simply absent from this pool.
+// Mimic is clue-gated and must never be an explicit contract target.
 const BOSS_POOL = [
   "Zulrah", "Vorkath", "Cerberus", "Kree'Arra", "King Black Dragon",
   "Chaos Elemental", "Crazy Archaeologist", "Scorpia",
@@ -128,7 +129,7 @@ const BOSS_POOL = [
   "Dagannoth Supreme", "Dagannoth Rex", "Dagannoth Prime",
   "Callisto", "Vet'ion", "Chaos Fanatic", "Scorpia",
   "Kalphite Queen", "Abyssal Sire", "Alchemical Hydra", "Thermonuclear Smoke Devil",
-  "Sarachnis", "Corporeal Beast", "Mimic",
+  "Sarachnis", "Corporeal Beast",
 ];
 
 const RAID_NPCS = [

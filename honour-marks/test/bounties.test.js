@@ -15,6 +15,8 @@ function check(label, cond) {
 }
 
 function main() {
+  check("Mimic is never eligible as an assigned bounty target", !bounties.BOSS_POOL.includes("Mimic"));
+  check("Mimic remains mapped for hiscores tracking", ACTIVITY_MAP.Mimic === "mimic");
   // ---- Board shape: 5 total, category caps, random sizes ----
   const board = bounties.generateBoard();
   check("board has 5 bounties", board.length === 5);
@@ -96,7 +98,10 @@ function main() {
     }
     if (m.category === "boss") {
       for (const r of m.requirements) {
-        if (r.boss) check("named boss is from the pool", bounties.BOSS_POOL.includes(r.boss));
+        if (r.boss) {
+          check("named boss is from the pool", bounties.BOSS_POOL.includes(r.boss));
+          check("single/triple named requirements never assign Mimic", r.boss !== "Mimic");
+        }
       }
     }
     // Boss KC is scaled 2.5x the normal quest (effort matches the 2.5x pay):
