@@ -35,7 +35,7 @@ or feature enforcement exists in this documentation-only PR.
 | Registration and account linking | Optional internal clan Rank XP and configurable rank ladder |
 | Daily, weekly and monthly solo quests | Clan-wide pool objectives and reward boosts |
 | Standard shared pool/party quests | Rotating bounty board |
-| HM currency, inventory, item/perk purchases up to Tier 1 | Automatic daily skip-token benefit; item/perk upgrades above Tier 1 |
+| HM currency, inventory, Item Tier 1 and Perk Tiers 1–2 | Automatic daily skip-token benefit; Item Tiers 2–3 and Perk Tiers 3–5 |
 | HM leaderboard and progress checking | Custom quest targets, rewards and difficulty configuration |
 | Completion DMs and basic logs | Advanced clan statistics and configurable branding |
 | Setup, admin delegation, permissions, account corrections, export/deletion | Future designated Premium gameplay additions, documented when released |
@@ -49,15 +49,16 @@ not removing the ordinary gameplay difficulty selector.
 
 Approved public-product purchase limits:
 
-- Free servers may buy **Tier 1 only** for items and perks, subject to the usual
-  price, progression and feature-capability checks.
+- Free servers may buy **Item Tier 1** and **Perk Tiers 1–2**, subject to the
+  usual price, progression and feature-capability checks. This supersedes the
+  earlier proposal limiting both product types to Tier 1.
 - Premium servers may purchase higher tiers using HM at the normal prices.
   Premium unlocks eligibility; it does not give items/perks away for free or
   bypass sequential upgrade requirements.
 - The current item system has Tiers 1–3; the current perk system has Tiers 1–5.
-  Therefore Item Tiers 2–3 and Perk Tiers 2–5 require a subscription. This
-  implements the requested "only up to Tier 1" rule without leaving Tiers 4–5
-  unintentionally accessible. Boost tiers and consumables are separate product
+  Therefore **Item Tiers 2–3 and Perk Tiers 3–5 require a subscription**.
+  Perk Tier 2 remains available without a subscription.
+  Boost tiers and consumables are separate product
   types; this change alone does not add a new tier restriction to those.
 - Enforce the cap in purchase services and at final confirmation, not just
   disabled buttons. Recheck the guild entitlement before debiting HM; a
@@ -312,8 +313,9 @@ validate extraction, but is not the proposed paid distribution model.
 - Rank disabled without Heimdall tables; enabled/configured ladder; no-op
   benefits hidden and truthful disabled-mode clan rewards.
 - Panel pagination, guide/embed budgets, rank projections and no public pings.
-- Free servers can purchase Tier 1 items/perks but no higher tiers; subscribed
-  servers can upgrade sequentially through Item Tier 3 and Perk Tier 5. Reject
+- Free servers can purchase Item Tier 1 and Perk Tiers 1–2, but not Item
+  Tiers 2–3 or Perk Tiers 3–5; subscribed servers can upgrade sequentially
+  through Item Tier 3 and Perk Tier 5. Reject
   stale-button upgrades after expiry without debiting HM. Retain prior ownership
   and permitted benefits through lapse and renewal; no duplicate charges.
 - Free/Premium feature matrix enforced across interactions, services and timers;
