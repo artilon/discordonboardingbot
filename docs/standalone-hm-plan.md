@@ -6,16 +6,87 @@ are unchanged. Findings are based on the current checkout, not a live audit.
 
 ## Agreed direction
 
-Build a separately distributed, self-hosted Honour Marks package first, with
-clan Rank XP optional and disabled by default. Prepare the design for eventual
-multi-server hosting, but do not advertise the existing bot as multi-tenant safe.
-Keep Odinheim's working deployment separate throughout the extraction.
+Build a separate Honour Marks product with a useful free tier and a proposed
+$5 USD per Discord server per month subscription unlocking all Premium features.
+Clan Rank XP stays optional and defaults off even on subscribed servers.
+The subscription goal supersedes the original self-hosted-first distribution
+recommendation: use a hosted, inviteable public bot for enforceable entitlements.
+Self-hosted distribution is no longer the primary paid-product plan and must
+not be described as reliably paywall-enforceable if operators can edit the code.
+Keep Odinheim's working deployment separate throughout the extraction; the
+existing bot is not yet multi-tenant safe. Billing provider, hosting, Discord
+monetization requirements and distribution/license choices still need review.
 
 The first implementation should live in a clearly separate package, leaving
 `honour-marks/` and root `onboarding.js` operationally unchanged. A new public
 repository/application/database is the release destination, not an automatic
 replacement for this repository or its Discord application. Creating that
 repository and selecting its license require owner approval.
+
+## Subscription scope — approved feature split
+
+One subscription covers one Discord server, not individual members. Premium
+means all currently defined Premium features; it does not require every member
+to pay or enable optional features. No checkout, charges, entitlement service
+or feature enforcement exists in this documentation-only PR.
+
+| Free | Premium — proposed $5 USD/server/month |
+|---|---|
+| Registration and account linking | Optional internal clan Rank XP and configurable rank ladder |
+| Daily, weekly and monthly solo quests | Clan-wide pool objectives and reward boosts |
+| Standard shared pool/party quests | Rotating bounty board |
+| HM currency, standard shop and inventory | Automatic daily skip-token benefit |
+| HM leaderboard and progress checking | Custom quest targets, rewards and difficulty configuration |
+| Completion DMs and basic logs | Advanced clan statistics and configurable branding |
+| Setup, admin delegation, permissions, account corrections, export/deletion | Future designated Premium gameplay additions, documented when released |
+
+Standard shared pool/party quests and the clan-wide pool objective are distinct:
+only the latter is subscription-gated. Keep standard per-quest difficulty
+choices free; Premium customization means operator editing of rules/rewards,
+not removing the ordinary gameplay difficulty selector.
+
+### Daily skip token
+
+Automatic daily skip-token grants are Premium-only. Centralize this entitlement
+check for the scheduled grant and every other route that can invoke the daily
+benefit. No free daily allowance is implied. Persist grants per guild/user/reset
+period so scheduler overlap, restarts and subscription changes cannot duplicate
+a grant or backfill unsubscribed days.
+
+On lapse, stop new automatic grants but preserve inventory. Already-owned
+skip tokens remain usable under the normal skip rules; do not confiscate or
+silently expire them. The basic quest skip/cancellation rules are otherwise
+unchanged. This subscription benefit does not authorize unrelated token grants
+or create an extra daily grant when a subscription is renewed mid-day.
+
+### Subscription lifecycle and enforcement
+
+- Server-side capabilities must guard buttons, slash commands, shop purchases,
+  background generation/grants and direct service calls, not merely hide UI.
+- Expiry stops creation of new Premium quests/bounties and new daily skip-token
+  grants. Already-active quests can finish and pay the reward terms committed
+  when they started, including their committed Rank XP. Expired quests retain
+  their documented partial-credit rules; do not retroactively invent rewards.
+- Pause new Rank XP accrual for newly started work after lapse; keep earned XP,
+  balances, inventory, history and rank settings. Read access, recovery, export,
+  existing-quest collection and administrative safety controls stay available.
+- Disable purchase/activation of new Rank-XP-only benefits when that capability
+  is off. Preserve owned purchases; existing effects on grandfathered active
+  quests need explicit tested handling. No silent conversion into HM.
+- Preserve clan boosts already awarded through their recorded expiry. Do not
+  start a new Premium clan objective after subscription lapse. Keep Premium
+  configuration saved for resubscription; use documented free defaults for new
+  free-tier work, not hidden paid customization that remains inadvertently active.
+- Billing/entitlement records are guild-scoped and separate from player HM.
+  Verify webhook authenticity, deduplicate events and handle out-of-order events;
+  never accept a member-supplied Premium flag or client-only check.
+- Payment-provider and Discord monetization eligibility/requirements must be
+  verified before implementation. Cancellation, effective expiry, refunds,
+  payment failure, outage/grace policy and server ownership transfer require
+  documented decisions. Do not grant cross-server access based on a payer ID.
+- Show clear upgrade/status information to authorized admins without spamming
+  players. No billing rollout or pricing changes to Odinheim are authorized by
+  this public-product plan.
 
 ## Verified blockers
 
@@ -112,7 +183,7 @@ current `/setup` behavior in this planning PR.
 - UI capabilities come from mode, not scattered checks. Account changes in
   HM-only mode update HM identity without touching external roster records.
 
-**Decision needed before economy implementation:** in HM-only mode, hide
+**Economy policy:** in HM-only mode, hide
 Rank-XP-only purchases and boosts by default; retain meaningful HM benefits.
 Clan objectives should select only enabled reward kinds (HM boost when Rank XP
 is off). Document any impact on mixed-effect items/prestige. Do not silently
@@ -188,10 +259,12 @@ Check asset/license/privacy readiness before calling it a public release.
 
 ### Phase 5 — release gate
 
-Owner approves name/license and destination repository. Publish a tagged
-self-hosted release only after clean-install and isolation tests pass.
-An inviteable hosted public bot, billing or unlimited-clan service is outside
-this first release and needs a separate operating/capacity plan.
+Owner approves name/license and destination repository. Prepare a tagged
+release only after clean-install, isolation and entitlement tests pass.
+The hosted public launch additionally requires the subscription lifecycle,
+provider compliance and capacity gates described above. No unlimited-clan or
+zero-operating-cost promise is made. A private self-hosted test deployment may
+validate extraction, but is not the proposed paid distribution model.
 
 ## Required regression matrix
 
@@ -212,12 +285,19 @@ this first release and needs a separate operating/capacity plan.
 - Rank disabled without Heimdall tables; enabled/configured ladder; no-op
   benefits hidden and truthful disabled-mode clan rewards.
 - Panel pagination, guide/embed budgets, rank projections and no public pings.
+- Free/Premium feature matrix enforced across interactions, services and timers;
+  daily token grants deduplicate per guild/user/reset; no unsubscribed backfill.
+- Subscription lapse preserves tokens and active quest rewards; renewals do not
+  double-grant; existing inventory remains usable; no cross-guild entitlement.
+- Duplicate/out-of-order billing events, forged webhooks, provider outage and
+  cancellation/refund scenarios follow the agreed entitlement policy.
 - Background guild failure does not block other guilds; fresh registration and
   bot restart cannot replay old awards or leak settings/data between guilds.
 
 ## Immediate next step
 
-Review this plan and resolve the HM-only economy policy and whether optional
-internal Rank XP belongs in the first release or follows the HM-only pilot.
-Then implement Phase 1 separately. No production SQL or restart is necessary
+Review the updated Premium scope, then choose the billing/hosting approach
+after verifying Discord and provider requirements. Build Phase 1 separately,
+followed by guild isolation, optional Rank XP and centralized capabilities.
+Keep payment activation gated on lifecycle and entitlement tests. No production SQL or restart is necessary
 for this documentation-only PR.
