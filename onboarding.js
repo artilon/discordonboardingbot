@@ -7268,6 +7268,10 @@ async function syncClanChatAccessForMember(member) {
 async function syncOrientationAccessForMember(member) {
   const channel = await getAnyChannelById(ORIENTATION_CHANNEL_ID, "ServerPrivacy");
   if (!channel) return;
+  if (isPendingNicknameVerification(member)) {
+    await setMemberChannelBlock(channel, member.id, true, "Pending nickname setup takes precedence over orientation");
+    return;
+  }
   await setMemberChannelAllow(channel, member.id, isPendingOrientation(member), "Orientation channel stays visible until the role is accepted");
 }
 
@@ -7288,7 +7292,12 @@ async function syncPendingOnboardingAccessForMember(member) {
   const channels = member.guild?.channels?.cache;
   if (!channels) return;
   for (const channel of channels.values()) {
-    if (PENDING_ONBOARDING_VISIBLE_CHANNEL_IDS.has(channel.id)) {
+    // Orientation owns its temporary member allow. Generic cleanup must not
+    // delete that allow immediately after the orientation reconciler adds it.
+    // Pending nickname verification still takes precedence over staff setup.
+    if (channel.id === ORIENTATION_CHANNEL_ID && !isPending) {
+      await setMemberChannelAllow(channel, member.id, isPendingOrientation(member), "Orientation channel stays visible until the role is accepted");
+    } else if (PENDING_ONBOARDING_VISIBLE_CHANNEL_IDS.has(channel.id)) {
       await setMemberChannelAllow(channel, member.id, isPending, reason);
     } else {
       await setMemberChannelBlock(channel, member.id, isPending, reason);
@@ -7673,13 +7682,18 @@ const ORIENTATION_BUTTONS = {
 
 const hasAnyRole = (member, roleIds) => roleIds.some((id) => memberHasRole(member, id));
 
-function orientationDeniedEmbed(cfg) {
+function orientationDeniedEmbed(cfg, member) {
+  const other = cfg === ORIENTATION_BUTTONS[ID.ORIENT_LEADER]
+    ? { cfg: ORIENTATION_BUTTONS[ID.ORIENT_STAFF], button: "I Accept Staff/Jr. Staff Role" }
+    : { cfg: ORIENTATION_BUTTONS[ID.ORIENT_LEADER], button: "I Accept Leader Role" };
   return new EmbedBuilder()
     .setColor(COLOR.bad)
     .setTitle("This button isn't available to you")
     .setDescription(
       `This one is for members with the **${cfg.label}** role.\n\n` +
-      "If you think that's a mistake, please reach out to a Leader or Owner."
+      (hasAnyRole(member, other.cfg.requiredRoleIds)
+        ? `Please click **${other.button}** instead. Your roles have not been changed.`
+        : "If you think that's a mistake, please reach out to a Leader or Owner.")
     );
 }
 
@@ -7687,17 +7701,13 @@ async function onOrientationAccept(interaction) {
   const cfg = ORIENTATION_BUTTONS[interaction.customId];
   if (!cfg) return;
 
-  // 1) Quick check with the role data that came with the click.
-  if (!hasAnyRole(interaction.member, cfg.requiredRoleIds)) {
-    return interaction.reply({ embeds: [orientationDeniedEmbed(cfg)], flags: MessageFlags.Ephemeral });
-  }
-
+  console.log(`[Orientation] Click user=${interaction.user.id} button=${interaction.customId}`);
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  // 2) Re-check on a fresh copy of the member right before assigning anything.
+  // Fetch current roles over REST; a cached member or click payload can be stale after promotion.
   let member;
   try {
-    member = await interaction.guild.members.fetch(interaction.user.id);
+    member = await interaction.guild.members.fetch({ user: interaction.user.id, force: true });
   } catch (err) {
     console.error(`[Orientation] Could not fetch ${interaction.user.id}: ${err.message}`);
     return interaction.editReply({
@@ -7706,7 +7716,8 @@ async function onOrientationAccept(interaction) {
   }
 
   if (!hasAnyRole(member, cfg.requiredRoleIds)) {
-    return interaction.editReply({ embeds: [orientationDeniedEmbed(cfg)] });
+    console.log(`[Orientation] Denied user=${interaction.user.id} button=${interaction.customId}; no role/access changes`);
+    return interaction.editReply({ embeds: [orientationDeniedEmbed(cfg, member)] });
   }
 
   if (memberHasRole(member, cfg.grantRoleId)) {
@@ -7717,10 +7728,10 @@ async function onOrientationAccept(interaction) {
 
   try {
     await member.roles.add(cfg.grantRoleId, `Orientation — accepted ${cfg.label} role`);
-    // Hide the orientation channel for them right away — no need to wait for the heartbeat.
-    await syncOrientationAccessForMember(member).catch((e) =>
-      console.error(`[ServerPrivacy] Could not hide orientation channel for ${interaction.user.id}: ${e.message}`)
-    );
+    member = await interaction.guild.members.fetch({ user: interaction.user.id, force: true });
+    if (!memberHasRole(member, cfg.grantRoleId)) {
+      throw new Error("Verified role missing after assignment; orientation access not intentionally removed");
+    }
   } catch (err) {
     console.error(`[Orientation] Could not give role ${cfg.grantRoleId} to ${interaction.user.id}: ${err.message}`);
     return interaction.editReply({
@@ -7734,7 +7745,7 @@ async function onOrientationAccept(interaction) {
   }
 
   console.log(`[Orientation] ${interaction.user.id} accepted ${cfg.label} role.`);
-  return interaction.editReply({
+  await interaction.editReply({
     embeds: [
       new EmbedBuilder()
         .setColor(COLOR.ok)
@@ -7742,6 +7753,9 @@ async function onOrientationAccept(interaction) {
         .setDescription(`Thanks for confirming. You've accepted the **${cfg.label}** role, and your verified role has been added.`),
     ],
   });
+  await syncOrientationAccessForMember(member).catch((e) =>
+    console.error(`[ServerPrivacy] Could not sync orientation access for ${interaction.user.id}: ${e.message}`)
+  );
 }
 
 async function onCancel(interaction) {
@@ -11447,6 +11461,8 @@ module.exports = {
   _wikiDropRateCacheForTests: wikiDropRateCache,
   _wikiPageImageCacheForTests: wikiPageImageCache,
   _wikiItemImageCacheForTests: wikiItemImageCache,
+  onOrientationAccept,
+  ORIENTATION_BUTTONS,
   // Server Privacy exports
   CLAN_FRIEND_ROLE_ID,
   SOCIAL_CHATTER_ROLE_ID,
