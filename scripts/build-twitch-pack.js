@@ -50,6 +50,11 @@ copy("counter/hotkeys.ps1");
 copy("counter/run-hotkeys.bat");
 copy("counter/test-keys.bat");
 copy("counter/README.md");
+copy("spotify/spotify-server.js");
+copy("spotify/spotify.html");
+copy("spotify/run-spotify.bat");
+copy("spotify/spotify-config.json.example");
+copy("spotify/README.md");
 
 /* ---- 2. single-file overlay: same page with the QR encoder inlined ---- */
 const indexHtml = read("index.html");
@@ -106,6 +111,11 @@ counter/test-keys.bat                If a key does nothing, run test-keys.bat.
 counter/README.md                    Numpad + = chest, - = undo, 0 = PURPLE.
                                      Numpad + = chest, Numpad - = undo,
                                      Numpad 0 = PURPLE (banks streak, resets to 0).
+spotify/spotify-server.js            SPOTIFY NOW PLAYING: run with node, then
+spotify/spotify.html                 point an OBS Browser Source at
+spotify/run-spotify.bat              http://127.0.0.1:7392/  Windows: double-click
+spotify/spotify-config.json.example  run-spotify.bat. One-time Spotify connect
+spotify/README.md                    at http://127.0.0.1:7392/login (free, ~3 min).
 README.md                           Full setup notes, troubleshooting, and the rules
                                     about what Twitch does and doesn't allow.
 

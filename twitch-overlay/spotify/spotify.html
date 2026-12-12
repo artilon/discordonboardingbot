@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Odinheim — now playing</title>
+<!--
+  SPOTIFY NOW PLAYING OVERLAY
+  ==========================================================================
+  Shows the track you're listening to on Spotify (your stream can't hear it,
+  but viewers can see it). Fed by spotify-server.js over Server-Sent Events.
+
+      node twitch-overlay/spotify/spotify-server.js
+
+  OBS Browser Source ->  http://127.0.0.1:7392/   (not Local file)
+
+  URL options:
+      &pos=pos-top-right  -bottom-right, -top-left, -bottom-left, pos-center
+      &scale=1.3
+      &art=false          hide the album art
+      &hide-when-idle=true  hide the card entirely when nothing is playing
+      &eyebrow=NOW PLAYING
+-->
+
+<style>
+  :root {
+    --gold: #f0c96b;
+    --gold-hot: #ffe6a8;
+    --parchment: #f5ecd8;
+    --muted: #a9b4c2;
+    --up: #7ee2a8;
+    --down: #ff8a7a;
+    --scale: 1;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: transparent;
+    overflow: hidden;
+    user-select: none;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  #stage {
+    position: fixed; inset: 0;
+    display: flex; padding: 48px;
+    align-items: flex-end; justify-content: flex-start;
+    pointer-events: none;
+  }
+  #stage.pos-bottom-left  { justify-content: flex-start; align-items: flex-end; }
+  #stage.pos-bottom-right { justify-content: flex-end;   align-items: flex-end; }
+  #stage.pos-top-left     { justify-content: flex-start; align-items: flex-start; }
+  #stage.pos-top-right    { justify-content: flex-end;   align-items: flex-start; }
+  #stage.pos-center       { justify-content: center;     align-items: center; }
+
+  .hud {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: calc(16px * var(--scale));
+    padding: calc(14px * var(--scale)) calc(20px * var(--scale));
+    border-radius: calc(18px * var(--scale));
+    background:
+      radial-gradient(120% 140% at 50% -20%, rgba(240, 201, 107, 0.16), transparent 60%),
+      linear-gradient(165deg, rgba(22, 29, 39, 0.96), rgba(8, 12, 17, 0.97));
+    border: 1px solid rgba(240, 201, 107, 0.40);
+    box-shadow:
+      0 18px 44px rgba(0, 0, 0, 0.55),
+      inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    transition: opacity 400ms ease, transform 400ms ease;
+    max-width: calc(460px * var(--scale));
+  }
+  .hud.hidden { opacity: 0; transform: translateY(12px); }
+
+  .art {
+    width: calc(84px * var(--scale));
+    height: calc(84px * var(--scale));
+    border-radius: calc(12px * var(--scale));
+    object-fit: cover;
+    border: 1px solid rgba(240, 201, 107, 0.45);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
+    flex: none;
+    background: #161d27;
+  }
+  .art.placeholder {
+    display: grid; place-items: center;
+    font-size: calc(34px * var(--scale));
+    color: var(--gold);
+  }
+
+  .info { min-width: 0; flex: 1; }
+
+  .eyebrow {
+    font: 800 calc(10px * var(--scale)) / 1 ui-sans-serif, system-ui, sans-serif;
+    letter-spacing: 0.24em;
+    text-transform: uppercase;
+    color: var(--gold);
+    opacity: 0.85;
+    display: flex; align-items: center; gap: 8px;
+    margin-bottom: calc(6px * var(--scale));
+  }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--up); box-shadow: 0 0 10px var(--up);
+    transition: background 200ms ease, box-shadow 200ms ease;
+  }
+  .dot.paused { background: var(--muted); box-shadow: none; }
+  .dot.offline { background: var(--down); box-shadow: 0 0 10px var(--down); }
+
+  .title {
+    font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    font-size: calc(24px * var(--scale));
+    line-height: 1.1;
+    color: var(--parchment);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .artist {
+    margin-top: calc(3px * var(--scale));
+    font: 600 calc(13px * var(--scale)) / 1.2 ui-sans-serif, system-ui, sans-serif;
+    color: var(--gold);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .album {
+    margin-top: calc(2px * var(--scale));
+    font: 500 calc(11px * var(--scale)) / 1.2 ui-sans-serif, system-ui, sans-serif;
+    color: var(--muted);
+    opacity: 0.8;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  .progress-row {
+    margin-top: calc(10px * var(--scale));
+    display: flex; align-items: center; gap: calc(8px * var(--scale));
+  }
+  .bar {
+    flex: 1; height: calc(4px * var(--scale));
+    border-radius: 999px;
+    background: rgba(169, 180, 194, 0.22);
+    overflow: hidden;
+  }
+  .fill {
+    height: 100%; width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #b98a35, var(--gold), var(--gold-hot));
+  }
+  .time {
+    font: 600 calc(10px * var(--scale)) / 1 ui-monospace, Menlo, Consolas, monospace;
+    color: rgba(169, 180, 194, 0.75);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* track-change slide */
+  .info.swap { animation: swapIn 450ms cubic-bezier(0.2, 1.2, 0.3, 1); }
+  @keyframes swapIn {
+    0%   { opacity: 0; transform: translateY(10px); }
+    100% { opacity: 1; transform: translateY(0); }
+  }
+  .art.swap { animation: swapIn 450ms cubic-bezier(0.2, 1.2, 0.3, 1); }
+
+  @media (prefers-reduced-motion: reduce) {
+    .hud, .info.swap, .art.swap { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+
+<div id="stage" class="pos-bottom-left">
+  <div class="hud" id="hud">
+    <img class="art placeholder" id="art" alt="" />
+    <div class="info" id="info">
+      <div class="eyebrow"><span class="dot" id="dot"></span><span id="eyebrow">Now playing</span></div>
+      <div class="title" id="title">—</div>
+      <div class="artist" id="artist"></div>
+      <div class="album" id="album"></div>
+      <div class="progress-row">
+        <div class="bar"><div class="fill" id="fill"></div></div>
+        <span class="time" id="time">0:00 / 0:00</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ======================= EDIT ME (or use URL params) ======================= */
+const CONFIG = {
+  EYEBROW: "Now playing",        // small gold line up top
+  POSITION: "pos-bottom-left",
+  SCALE: 1,                      // 1.3 = bigger HUD
+  SHOW_ART: true,                // album art on the left
+  HIDE_WHEN_IDLE: false          // hide the card when nothing is playing
+};
+/* ========================================================================= */
+
+const params = new URLSearchParams(location.search);
+const pick = (k, fallback) => (params.has(k) ? params.get(k) : fallback);
+
+const EYEBROW = pick("eyebrow", CONFIG.EYEBROW);
+const POSITION = pick("pos", CONFIG.POSITION);
+const SCALE = Number(pick("scale", CONFIG.SCALE)) || 1;
+const SHOW_ART = String(pick("art", CONFIG.SHOW_ART)) !== "false";
+const HIDE_WHEN_IDLE = String(pick("hide-when-idle", CONFIG.HIDE_WHEN_IDLE)) === "true";
+
+const stage = document.getElementById("stage");
+const hud = document.getElementById("hud");
+const artEl = document.getElementById("art");
+const infoEl = document.getElementById("info");
+const dotEl = document.getElementById("dot");
+const eyebrowEl = document.getElementById("eyebrow");
+const titleEl = document.getElementById("title");
+const artistEl = document.getElementById("artist");
+const albumEl = document.getElementById("album");
+const fillEl = document.getElementById("fill");
+const timeEl = document.getElementById("time");
+
+eyebrowEl.textContent = EYEBROW;
+stage.className = POSITION;
+document.documentElement.style.setProperty("--scale", SCALE);
+artEl.style.display = SHOW_ART ? "" : "none";
+
+const fmt = (ms) => {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
+/* latest server state; progress is interpolated locally between polls so the
+   bar moves smoothly instead of jumping every 5 seconds */
+let now = { playing: false, connected: false };
+let lastUri = null;
+
+function paintProgress() {
+  if (!now.title) return;
+  const elapsed = now.playing ? now.progressMs + (Date.now() - now.at) : now.progressMs;
+  const clamped = Math.min(elapsed, now.durationMs || elapsed);
+  fillEl.style.width = now.durationMs ? (clamped / now.durationMs) * 100 + "%" : "0%";
+  timeEl.textContent = `${fmt(clamped)} / ${fmt(now.durationMs || 0)}`;
+}
+setInterval(paintProgress, 250);
+
+function render(state) {
+  now = state;
+
+  if (!state.connected) {
+    titleEl.textContent = "Spotify not connected";
+    artistEl.textContent = "open http://127.0.0.1:7392/login once";
+    albumEl.textContent = "";
+    dotEl.className = "dot offline";
+    hud.classList.toggle("hidden", HIDE_WHEN_IDLE);
+    return;
+  }
+
+  if (!state.title) {
+    titleEl.textContent = "nothing playing";
+    artistEl.textContent = "start something on Spotify";
+    albumEl.textContent = "";
+    dotEl.className = "dot paused";
+    fillEl.style.width = "0%";
+    timeEl.textContent = "0:00 / 0:00";
+    hud.classList.toggle("hidden", HIDE_WHEN_IDLE);
+    lastUri = null;
+    return;
+  }
+
+  hud.classList.remove("hidden");
+
+  if (state.uri !== lastUri) {
+    lastUri = state.uri;
+    titleEl.textContent = state.title;
+    artistEl.textContent = (state.artists || []).join(", ");
+    albumEl.textContent = state.album || "";
+    if (state.art) {
+      artEl.src = state.art;
+      artEl.classList.remove("placeholder");
+    } else {
+      artEl.removeAttribute("src");
+      artEl.classList.add("placeholder");
+      artEl.textContent = "♪";
+    }
+    infoEl.classList.remove("swap"); void infoEl.offsetWidth; infoEl.classList.add("swap");
+    artEl.classList.remove("swap"); void artEl.offsetWidth; artEl.classList.add("swap");
+  }
+
+  dotEl.className = "dot" + (state.playing ? "" : " paused");
+  eyebrowEl.textContent = state.playing ? EYEBROW : "Paused";
+  paintProgress();
+}
+
+/* Live link to the spotify server; EventSource reconnects on its own if the
+   server restarts, so a scene refresh isn't needed after a reboot. */
+const source = new EventSource("/events");
+source.onmessage = (event) => {
+  try {
+    render(JSON.parse(event.data));
+  } catch {}
+};
+source.onopen = () => { if (now.connected) dotEl.classList.remove("offline"); };
+source.onerror = () => dotEl.classList.add("offline");
+
+fetch("/api/now").then((r) => r.json()).then(render).catch(() => {});
+</script>
+</body>
+</html>

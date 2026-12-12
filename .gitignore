@@ -4,3 +4,5 @@ node_modules/
 honour-marks/.env
 honour-marks/node_modules/
 twitch-overlay/counter/counter-state.json
+twitch-overlay/spotify/spotify-config.json
+twitch-overlay/spotify/spotify-tokens.json
