@@ -250,6 +250,18 @@ function render(state) {
     return;
   }
 
+  if (state.error) {
+    titleEl.textContent = state.error === 403 ? "Spotify blocked the request (403)" : "Spotify API error " + state.error;
+    artistEl.textContent = state.error === 403
+      ? "the connected account isn't the app owner — see README"
+      : "check the server window for details";
+    albumEl.textContent = "";
+    dotEl.className = "dot offline";
+    hud.classList.remove("hidden");
+    lastUri = null;
+    return;
+  }
+
   if (!state.title) {
     titleEl.textContent = "nothing playing";
     artistEl.textContent = "start something on Spotify";

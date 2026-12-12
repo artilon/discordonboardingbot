@@ -87,6 +87,19 @@ set SPOTIFY_DEMO=1 && node spotify-server.js
   your Spotify dashboard is exactly `http://127.0.0.1:7392/callback`.
 - **Card says "nothing playing"** — start playback on any Spotify device.
   The API only reports what's actually playing.
+- **"Spotify blocked the request (403)"** — the account you connected at
+  `/login` is not the account that owns the developer app, and it isn't on
+  the app's allowlist. Spotify checks this on every API call. Fix it one of
+  two ways:
+  1. In the dashboard, open your app → **User Management** tab → **Add user**
+     → enter the full name and email of the Spotify account that's playing
+     music. (Up to 5 users. The app owner is always allowed.)
+  2. Or reconnect while logged in as the app owner: open
+     `http://127.0.0.1:7392/login` in a private/incognito window, log in
+     with the account that created the app, and Agree.
+  If it still 403s after that, Spotify is requiring the app owner to have
+  Premium — in that case use StreamElements' free Spotify widget instead
+  (their app is an established partner, so none of this applies).
 - **Red dot** — the overlay lost the server. Start `spotify-server.js`
   (or double-click `run-spotify.bat`).
 - **Port in use** — something else is on 7392. Set `SPOTIFY_PORT` and update
