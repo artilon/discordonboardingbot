@@ -10181,7 +10181,34 @@ async function findExistingTwitchLiveMessage(username) {
  * decideTwitchAlert and decideKickAlert delegate to this same core with
  * their own default `imageRefreshIntervalMs`.
  */
+// Keep the highest observed count for this platform's current stream only.
+function withPeakViewers(prevState, status) {
+  if (!status?.live) return status;
+  const sameSession = prevState.wasLive && status.id === prevState.lastAlertedStreamId;
+  const counts = [status.viewerCount, sameSession ? prevState.lastViewerCount : null]
+    .filter(value => typeof value === "number" && Number.isFinite(value) && value >= 0);
+  return { ...status, viewerCount: counts.length ? Math.max(...counts) : null };
+}
+
+// Recover the displayed peak when startup adopts an existing alert. Old alerts
+// use "Viewers" too, so no migration or database storage is needed.
+function displayedViewerPeak(message, platform) {
+  for (const embed of message?.embeds || []) {
+    const data = embed.data || embed;
+    const line = (data.description || "").split("\n").find(line => line.includes(`**${platform === "twitch" ? "Twitch" : "Kick"}:**`));
+    const combined = line?.match(/— ([\d,]+) watching/);
+    const field = (data.fields || []).find(field => field.name === "Viewers");
+    const raw = combined?.[1] ?? field?.value;
+    if (typeof raw === "string" && /^[\d,]+$/.test(raw)) {
+      const count = Number(raw.replace(/,/g, ""));
+      if (Number.isSafeInteger(count) && count >= 0) return count;
+    }
+  }
+  return null;
+}
+
 function decideLiveAlert(prevState, status, opts = {}) {
+  status = withPeakViewers(prevState, status);
   const now = opts.now ?? Date.now();
   const imageRefreshIntervalMs = opts.imageRefreshIntervalMs;
 
@@ -10233,9 +10260,9 @@ function decideLiveAlert(prevState, status, opts = {}) {
   return {
     shouldAlert: false,
     shouldUpdate,
-    // Preserved as-is; the caller overwrites lastTitle/lastGameName/
+    // Preserve the observed peak; the caller overwrites lastTitle/lastGameName/
     // lastImageRefreshAt once an update actually succeeds.
-    nextState: { ...prevState, wasLive: true },
+    nextState: { ...prevState, wasLive: true, lastViewerCount: status.viewerCount },
   };
 }
 
@@ -10259,7 +10286,7 @@ async function checkTwitchLiveStatus() {
   if (!isTwitchConfigured()) return;
   twitchPollInFlight = true;
   try {
-    const status = await fetchTwitchLiveStatus(TWITCH_USERNAME);
+    const status = withPeakViewers(config.twitchLiveState, await fetchTwitchLiveStatus(TWITCH_USERNAME));
     const { shouldAlert, shouldUpdate, nextState } = decideTwitchAlert(config.twitchLiveState, status);
 
     // Combined Twitch+Kick mode: when a combined alert is already active
@@ -10354,7 +10381,7 @@ async function primeTwitchLiveState() {
         lastAlertMessage: adoptedAsCombined ? null : existingMessage,
         lastTitle: null,
         lastGameName: null,
-        lastViewerCount: null,
+        lastViewerCount: withPeakViewers({ wasLive: true, lastAlertedStreamId: status.id, lastViewerCount: displayedViewerPeak(existingMessage, "twitch") }, status).viewerCount,
         lastThumbnailUrl: status.thumbnailUrl || "",
         lastUserName: status.userName || TWITCH_USERNAME,
         lastImageRefreshAt: 0,
@@ -10562,7 +10589,7 @@ async function checkKickLiveStatus() {
   if (!isKickConfigured()) return;
   kickPollInFlight = true;
   try {
-    const status = await fetchKickLiveStatus(KICK_USERNAME);
+    const status = withPeakViewers(config.kickLiveState, await fetchKickLiveStatus(KICK_USERNAME));
     const { shouldAlert, shouldUpdate, nextState } = decideKickAlert(config.kickLiveState, status);
 
     // Combined Twitch+Kick mode — same handoff as checkTwitchLiveStatus:
@@ -10638,7 +10665,7 @@ async function primeKickLiveState() {
         lastAlertMessage: adoptedAsCombined ? null : existingMessage,
         lastTitle: null,
         lastGameName: null,
-        lastViewerCount: null,
+        lastViewerCount: withPeakViewers({ wasLive: true, lastAlertedStreamId: status.id, lastViewerCount: displayedViewerPeak(existingMessage, "kick") }, status).viewerCount,
         lastThumbnailUrl: status.thumbnailUrl || "",
         lastUserName: status.userName || KICK_USERNAME,
         lastImageRefreshAt: 0,
@@ -10795,6 +10822,8 @@ function snapshotCombinedState() {
   combined.lastKickTitle = config.kickLiveState.lastTitle || null;
   combined.lastKickGame = config.kickLiveState.lastGameName || null;
   combined.lastKickStreamId = config.kickLiveState.lastAlertedStreamId || null;
+  combined.lastTwitchViewerCount = config.twitchLiveState.lastViewerCount ?? null;
+  combined.lastKickViewerCount = config.kickLiveState.lastViewerCount ?? null;
 }
 
 /** Clears all combined-alert tracking. Any combined message already posted stays in the channel as a historical record, same as single-platform alerts do when a stream ends. */
@@ -10810,6 +10839,8 @@ function resetCombinedState() {
   combined.lastKickTitle = null;
   combined.lastKickGame = null;
   combined.lastKickStreamId = null;
+  combined.lastTwitchViewerCount = null;
+  combined.lastKickViewerCount = null;
 }
 
 /**
@@ -10847,6 +10878,8 @@ async function updateCombinedLiveAlertIfNeeded() {
   const twitchState = config.twitchLiveState;
   const kickState = config.kickLiveState;
   const contentChanged =
+    (twitchState.lastViewerCount ?? null) !== (combined.lastTwitchViewerCount ?? null) ||
+    (kickState.lastViewerCount ?? null) !== (combined.lastKickViewerCount ?? null) ||
     (twitchState.lastTitle || "") !== (combined.lastTwitchTitle || "") ||
     (twitchState.lastGameName || "") !== (combined.lastTwitchGame || "") ||
     (twitchState.lastAlertedStreamId || "") !== (combined.lastTwitchStreamId || "") ||
@@ -10883,6 +10916,7 @@ async function revertCombinedToSingleAlert(survivorPlatform) {
   const username = survivorPlatform === "twitch" ? TWITCH_USERNAME : KICK_USERNAME;
   const buildAlert = survivorPlatform === "twitch" ? buildTwitchLiveAlert : buildKickLiveAlert;
   const stream = {
+    viewerCount: survivorState.lastViewerCount ?? null,
     userName: survivorState.lastUserName || username,
     title: survivorState.lastTitle || "",
     gameName: survivorState.lastGameName || "",
@@ -10982,6 +11016,8 @@ function adoptCombinedAlertMessage(message) {
   combined.lastKickTitle = null;
   combined.lastKickGame = null;
   combined.lastKickStreamId = null;
+  combined.lastTwitchViewerCount = null;
+  combined.lastKickViewerCount = null;
 }
 
 // ================= WIRING =================
@@ -11461,6 +11497,8 @@ module.exports = {
   _wikiDropRateCacheForTests: wikiDropRateCache,
   _wikiPageImageCacheForTests: wikiPageImageCache,
   _wikiItemImageCacheForTests: wikiItemImageCache,
+  withPeakViewers,
+  displayedViewerPeak,
   onOrientationAccept,
   ORIENTATION_BUTTONS,
   // Server Privacy exports
