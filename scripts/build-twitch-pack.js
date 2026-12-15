@@ -55,6 +55,10 @@ copy("spotify/spotify.html");
 copy("spotify/run-spotify.bat");
 copy("spotify/spotify-config.json.example");
 copy("spotify/README.md");
+copy("christmas-tree/tree.html");
+copy("christmas-tree/tree-server.js");
+copy("christmas-tree/run-tree.bat");
+copy("christmas-tree/README.md");
 
 /* ---- 2. single-file overlay: same page with the QR encoder inlined ---- */
 const indexHtml = read("index.html");
@@ -116,6 +120,10 @@ spotify/spotify.html                 point an OBS Browser Source at
 spotify/run-spotify.bat              http://127.0.0.1:7392/  Windows: double-click
 spotify/spotify-config.json.example  run-spotify.bat. One-time Spotify connect
 spotify/README.md                    at http://127.0.0.1:7392/login (free, ~3 min).
+christmas-tree/run-tree.bat           CHRISTMAS TREE: double-click, then add an OBS
+christmas-tree/tree.html              Browser Source at http://127.0.0.1:7393/
+christmas-tree/tree-server.js         Twitch/Kick/StreamElements event listener.
+christmas-tree/README.md              Connect Streamer.bot and test the tree.
 README.md                           Full setup notes, troubleshooting, and the rules
                                     about what Twitch does and doesn't allow.
 

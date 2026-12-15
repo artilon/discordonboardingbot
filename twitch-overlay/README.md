@@ -136,6 +136,12 @@ Streamer.bot and Stream Decks hit the same HTTP API.
 
 Full details, API table and URL options: [`counter/README.md`](counter/README.md).
 
+## The Christmas ornament tree
+
+The **bare tree** starts empty, then animates in a name ornament for each Twitch/Kick follow or sub, Twitch Bits cheer, Kick Kicks gift, and StreamElements tip. It runs as a transparent OBS Browser Source and connects to the free Streamer.bot app on your PC. To use it, start `christmas-tree/run-tree.bat`, add `http://127.0.0.1:7393/` as a 1920×1080 Browser Source, then connect Twitch/Kick and StreamElements inside Streamer.bot. No separate paid overlay service or custom action setup is needed.
+
+The exact click-by-click setup, demo URL and troubleshooting are in [`christmas-tree/README.md`](christmas-tree/README.md).
+
 ## Setup in OBS
 
 **1. Add the source.** In your scene: **+** under *Sources* → **Browser** → name it

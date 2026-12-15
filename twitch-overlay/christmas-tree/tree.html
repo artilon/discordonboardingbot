@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Odinheim Christmas Tree</title>
+<style>
+  :root { color-scheme: dark; --gold: #f3c76a; --cream: #fff4d8; }
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; }
+  body { font-family: Georgia, "Times New Roman", serif; }
+  #scene { position: relative; width: 100vw; height: 100vh; overflow: hidden; isolation: isolate; }
+  #snow { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; }
+  .tree-wrap { position: absolute; width: min(72vw, 690px); height: min(96vh, 900px); left: 50%; bottom: -1.5vh; transform: translateX(-50%); z-index: 1; filter: drop-shadow(0 0 24px rgba(255, 213, 130, .10)); }
+  #tree { width: 100%; height: 100%; overflow: visible; }
+  .evergreen { fill: url(#pine); stroke: #194331; stroke-width: 3; stroke-linejoin: round; }
+  .bough-line { fill: none; stroke: rgba(139, 193, 133, .26); stroke-width: 5; stroke-linecap: round; }
+  .trunk { fill: #765037; stroke: #39291e; stroke-width: 4; }
+  .snow-bank { fill: #eaf2ed; opacity: .88; }
+  .star { fill: #ffe9a5; stroke: #d9a840; stroke-width: 3; filter: url(#starGlow); }
+  .star-core { fill: #fff9db; }
+  .ornament { transform-box: fill-box; transform-origin: center; pointer-events: none; }
+  .ornament-drop { transform-box: fill-box; transform-origin: center; animation: arrive 1.05s cubic-bezier(.18,.8,.26,1.18) both; }
+  .ornament-ball { stroke: rgba(255,255,255,.76); stroke-width: 2; filter: url(#ballShadow); }
+  .ornament-glint { fill: rgba(255,255,255,.78); }
+  .ornament-cap { fill: #e5c56d; stroke: #997739; stroke-width: 1.5; }
+  .ornament-loop { fill: none; stroke: #e5c56d; stroke-width: 2.3; }
+  .ornament-name { fill: #fff8e8; font-family: Arial, sans-serif; font-weight: 800; text-anchor: middle; dominant-baseline: middle; paint-order: stroke; stroke: rgba(38,25,16,.62); stroke-width: 2px; stroke-linejoin: round; letter-spacing: -.3px; }
+  .newest .ornament-ball { filter: url(#newBallGlow); }
+  .toast { position: absolute; z-index: 4; left: 50%; top: 7.5%; transform: translate(-50%,-10px) scale(.94); opacity: 0; max-width: min(86vw, 680px); padding: 14px 25px 15px; text-align: center; color: var(--cream); background: linear-gradient(135deg, rgba(18,45,35,.9), rgba(27,57,43,.82)); border: 1px solid rgba(243,199,106,.75); border-radius: 16px; box-shadow: 0 10px 35px #0005, 0 0 24px rgba(243,199,106,.15); backdrop-filter: blur(7px); transition: opacity .28s ease, transform .36s cubic-bezier(.2,.8,.2,1); }
+  .toast.show { opacity: 1; transform: translate(-50%,0) scale(1); }
+  .toast-kicker { display: block; margin-bottom: 4px; color: var(--gold); font: 700 12px/1.2 Arial, sans-serif; letter-spacing: .2em; text-transform: uppercase; }
+  .toast-name { display: block; font-size: clamp(20px, 3vw, 31px); font-weight: 700; overflow-wrap: anywhere; text-shadow: 0 2px 12px #0008; }
+  .toast-detail { display: block; margin-top: 3px; color: #dce8d7; font: 600 12px/1.25 Arial, sans-serif; letter-spacing: .08em; text-transform: uppercase; }
+  .status { position: absolute; z-index: 5; right: 18px; bottom: 15px; display: flex; align-items: center; gap: 7px; padding: 7px 10px; border-radius: 99px; color: #e9eee8; background: rgba(16,27,23,.52); font: 11px/1 Arial,sans-serif; opacity: .72; }
+  .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #ddaa56; box-shadow: 0 0 8px currentColor; }
+  .status.connected .status-dot { color: #8fe0a1; background: #8fe0a1; }
+  .status.disconnected .status-dot { color: #f2a084; background: #f2a084; }
+  .status.demo { cursor: pointer; }
+  .status.demo:hover { opacity: 1; }
+  .debug { position:absolute; z-index:6; left:10px; bottom:10px; padding:5px 8px; color:#d6ded8; background:#14251dbb; border-radius:5px; font:11px Arial,sans-serif; }
+  @keyframes arrive { 0% { transform: translateY(-330px) rotate(-26deg) scale(.48); opacity: 0; } 60% { opacity: 1; transform: translateY(10px) rotate(8deg) scale(1.06); } 78% { transform: translateY(-7px) rotate(-4deg) scale(.98); } 100% { transform: translateY(0) rotate(0) scale(1); opacity: 1; } }
+  @keyframes twinkle { 0%,100% { opacity:.28; transform:scale(.75); } 50% { opacity:.95; transform:scale(1.25); } }
+  @keyframes snowFall { from { transform: translateY(-10vh); } to { transform: translateY(110vh); } }
+  .snowflake { position:absolute; top:-6vh; left:var(--x); width:var(--size); height:var(--size); border-radius:50%; background:#fff; opacity:var(--alpha); box-shadow:0 0 8px #fff9; animation:snowFall var(--duration) linear var(--delay) infinite; }
+  @media (max-width: 650px) { .tree-wrap { width: 92vw; height: 88vh; bottom: 2vh; } .toast { top: 4%; padding: 10px 17px 12px; } .status { right: 8px; bottom: 8px; } }
+  @media (prefers-reduced-motion: reduce) { *,*::before,*::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: .01ms !important; } }
+</style>
+</head>
+<body>
+<div id="scene" aria-label="Christmas tree overlay">
+  <div id="snow" aria-hidden="true"></div>
+  <div class="tree-wrap">
+    <svg id="tree" viewBox="0 0 600 820" role="img" aria-label="A Christmas tree waiting for ornaments">
+      <defs>
+        <linearGradient id="pine" x1="0" y1="0" x2="1" y2=".9"><stop offset="0" stop-color="#367855"/><stop offset=".46" stop-color="#205c3d"/><stop offset="1" stop-color="#10412f"/></linearGradient>
+        <radialGradient id="redGlass" cx="30%" cy="22%" r="78%"><stop offset="0" stop-color="#ffb3a0"/><stop offset=".18" stop-color="#f06a55"/><stop offset=".72" stop-color="#bb302d"/><stop offset="1" stop-color="#6e171d"/></radialGradient>
+        <radialGradient id="goldGlass" cx="30%" cy="22%" r="78%"><stop offset="0" stop-color="#fff2b4"/><stop offset=".2" stop-color="#f4d578"/><stop offset=".78" stop-color="#c18a2e"/><stop offset="1" stop-color="#70481f"/></radialGradient>
+        <radialGradient id="blueGlass" cx="30%" cy="22%" r="78%"><stop offset="0" stop-color="#c9eff2"/><stop offset=".2" stop-color="#65bcc4"/><stop offset=".76" stop-color="#247a82"/><stop offset="1" stop-color="#164651"/></radialGradient>
+        <radialGradient id="violetGlass" cx="30%" cy="22%" r="78%"><stop offset="0" stop-color="#edc7fc"/><stop offset=".2" stop-color="#b783d6"/><stop offset=".76" stop-color="#75429d"/><stop offset="1" stop-color="#41235e"/></radialGradient>
+        <filter id="starGlow" x="-150%" y="-150%" width="400%" height="400%"><feGaussianBlur stdDeviation="5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+        <filter id="ballShadow" x="-60%" y="-60%" width="220%" height="220%"><feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#09190f" flood-opacity=".62"/></filter>
+        <filter id="newBallGlow" x="-90%" y="-90%" width="280%" height="280%"><feDropShadow dx="0" dy="0" stdDeviation="8" flood-color="#ffe2a0" flood-opacity=".86"/><feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#09190f" flood-opacity=".6"/></filter>
+      </defs>
+      <!-- Star and its little hanging ring -->
+      <path d="M300 80 L300 105" stroke="#e5c56d" stroke-width="4"/>
+      <path class="star" d="M300 21 L311 49 L341 51 L318 70 L325 99 L300 83 L275 99 L282 70 L259 51 L289 49 Z"/>
+      <circle class="star-core" cx="300" cy="59" r="5"/>
+      <!-- Tiered evergreen -->
+      <path class="evergreen" d="M300 94 L270 155 L286 151 L246 211 L268 204 L216 277 L247 265 L183 354 L225 339 L151 430 L203 410 L115 508 L176 487 L67 600 L151 572 L37 691 L228 648 L232 719 L368 719 L372 648 L563 691 L449 572 L533 600 L424 487 L485 508 L397 410 L449 430 L375 339 L417 354 L353 265 L384 277 L332 204 L354 211 L314 151 L330 155 Z"/>
+      <path class="bough-line" d="M269 164 Q300 174 332 162 M238 233 Q300 249 362 230 M202 307 Q300 331 398 305 M165 390 Q300 421 435 389 M125 477 Q300 512 475 476 M86 568 Q300 601 514 568 M62 655 Q300 686 538 655"/>
+      <path class="trunk" d="M264 690 L336 690 L350 774 L250 774 Z"/>
+      <path class="snow-bank" d="M85 776 Q166 754 231 776 Q300 747 369 776 Q438 753 519 776 Q550 788 580 804 L20 804 Q48 783 85 776Z"/>
+      <!-- Ornament groups are inserted here by the overlay -->
+      <g id="ornaments"></g>
+    </svg>
+  </div>
+  <div class="toast" id="toast" aria-live="polite"><span class="toast-kicker" id="toastKicker">A new ornament</span><span class="toast-name" id="toastName"></span><span class="toast-detail" id="toastDetail"></span></div>
+  <div class="status" id="status" title="Streamer.bot connection"><span class="status-dot"></span><span id="statusText">Connecting to Streamer.bot…</span></div>
+</div>
+<script>
+(() => {
+  'use strict';
+  const params = new URLSearchParams(location.search);
+  const wsHost = params.get('host') || '127.0.0.1';
+  const wsPort = params.get('port') || '8080';
+  const wsPath = params.get('path') || '/';
+  const wsPassword = params.get('password') || '';
+  const demoMode = params.get('demo') === '1';
+  const ornamentsNode = document.getElementById('ornaments');
+  const statusNode = document.getElementById('status');
+  const statusText = document.getElementById('statusText');
+  const toast = document.getElementById('toast');
+  const toastKicker = document.getElementById('toastKicker');
+  const toastName = document.getElementById('toastName');
+  const toastDetail = document.getElementById('toastDetail');
+  const colors = ['redGlass', 'goldGlass', 'blueGlass', 'violetGlass'];
+  // Positions are SVG coordinates, distributed from the top branches to the skirt.
+  const spots = [
+    [300,190],[270,237],[331,242],[235,300],[300,318],[365,300],
+    [190,376],[260,392],[338,394],[410,374],[150,461],[220,476],
+    [300,488],[380,476],[450,460],[110,548],[190,555],[270,570],
+    [350,570],[430,555],[490,544]
+  ];
+  const placed = [];
+  let nextSpot = 0;
+  let toastTimer;
+
+  function safeName(value) {
+    const name = String(value ?? '').replace(/[\\<>\u0000-\u001f]/g, '').trim().slice(0, 24);
+    return name || 'A friend';
+  }
+  function setStatus(state, text) {
+    statusNode.className = 'status ' + state;
+    statusText.textContent = text;
+  }
+  function showToast(name, detail) {
+    toastName.textContent = name;
+    toastDetail.textContent = detail;
+    toastKicker.textContent = 'A new ornament';
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 4300);
+  }
+  function makeSvg(tag, attrs) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [key, value] of Object.entries(attrs)) if (value !== undefined && value !== null) el.setAttribute(key, value);
+    return el;
+  }
+  function ornament(name, detail, color) {
+    name = safeName(name);
+    const [x, y] = spots[nextSpot % spots.length];
+    const group = makeSvg('g', { class: 'ornament newest', transform: `translate(${x} ${y})`, 'aria-label': `${name} ornament` });
+    const drop = makeSvg('g', { class: 'ornament-drop' });
+    const loop = makeSvg('path', { class: 'ornament-loop', d: 'M-5 -25 C-5 -38 5 -38 5 -25' });
+    const cap = makeSvg('rect', { class: 'ornament-cap', x: '-7', y: '-26', width: '14', height: '8', rx: '2' });
+    const ball = makeSvg('circle', { class: 'ornament-ball', cx: '0', cy: '0', r: '25', fill: `url(#${color || colors[(nextSpot + placed.length) % colors.length]})` });
+    const glint = makeSvg('ellipse', { class: 'ornament-glint', cx: '-9', cy: '-11', rx: '5', ry: '8', transform: 'rotate(28 -9 -11)' });
+    const labelBack = makeSvg('path', { d: 'M-23 -5 Q0 -10 23 -5 L21 9 Q0 15 -21 9 Z', fill: 'rgba(35,25,20,.45)' });
+    const label = makeSvg('text', { class: 'ornament-name', x: '0', y: '2', 'font-size': name.length > 12 ? '7' : name.length > 9 ? '8' : name.length > 6 ? '9' : '10', textLength: name.length > 8 ? '39' : undefined, lengthAdjust: 'spacingAndGlyphs' });
+    label.textContent = name;
+    drop.append(loop, cap, ball, glint, labelBack, label);
+    group.appendChild(drop);
+    ornamentsNode.appendChild(group);
+    group.addEventListener('animationend', (event) => {
+      if (event.target === drop) group.classList.remove('newest');
+    }, { once: true });
+    placed.push(group);
+    nextSpot++;
+    if (placed.length > spots.length) {
+      const old = placed.shift();
+      old.style.transition = 'opacity .45s ease, transform .45s ease';
+      old.style.opacity = '0';
+      old.style.transform += ' scale(.3)';
+      setTimeout(() => old.remove(), 500);
+    }
+    showToast(name, detail);
+  }
+  function getName(data, preferTarget = false) {
+    const candidates = preferTarget
+      ? [data?.targetUser?.name, data?.targetUser?.login, data?.recipient?.name, data?.recipientUser?.name, data?.user?.name, data?.username]
+      : [data?.user?.name, data?.user?.login, data?.targetUser?.name, data?.targetUser?.login, data?.recipient?.name, data?.recipientUser?.name, data?.username, data?.name];
+    return safeName(candidates.find(v => typeof v === 'string' && v.trim()));
+  }
+  function normalize(source, type, data) {
+    const key = `${source}.${type}`;
+    if (source === 'Twitch') {
+      if (type === 'Follow') return { name: getName(data, true), detail: 'FOLLOWED ON TWITCH' };
+      if (['Sub','ReSub','Subscription','Resubscription'].includes(type)) return { name: getName(data), detail: 'SUBSCRIBED ON TWITCH' };
+      if (['GiftSub','GiftBomb','GiftSubscription'].includes(type)) return { name: getName(data, true), detail: 'GIFT SUB • TWITCH' };
+      if (type === 'Cheer') {
+        const bits = Number(data?.bits ?? data?.amount ?? 0);
+        if (bits <= 0) return null;
+        return { name: getName(data), detail: `${bits} BITS • TWITCH` };
+      }
+    }
+    if (source === 'Kick') {
+      if (type === 'Follow') return { name: getName(data), detail: 'FOLLOWED ON KICK' };
+      if (['Subscription','Resubscription','GiftSubscription','MassGiftSubscription'].includes(type)) return { name: getName(data, type.includes('Gift')), detail: type.includes('Gift') ? 'GIFT SUB • KICK' : 'SUBSCRIBED ON KICK' };
+      if (['KicksGifted','KicksGiftedEvent'].includes(type)) return { name: getName(data), detail: `${Number(data?.amount || data?.kicks || 0) || 'KICK'} KICKS • KICK` };
+    }
+    if (source === 'StreamElements' && ['Tip','Donation'].includes(type)) {
+      const amount = Number(data?.amount || data?.tipAmount || 0);
+      const currency = String(data?.currency || '');
+      return { name: getName(data), detail: `TIPPED${amount ? ` ${amount} ${currency}`.trim() : ''} • STREAMELEMENTS` };
+    }
+    return null;
+  }
+  function onEvent(message) {
+    const event = message?.event;
+    if (!event || !message.data) return;
+    const item = normalize(event.source, event.type, message.data);
+    if (item) ornament(item.name, item.detail);
+  }
+  function connect() {
+    const url = `ws://${wsHost}:${wsPort}${wsPath.startsWith('/') ? wsPath : `/${wsPath}`}`;
+    let socket;
+    try { socket = new WebSocket(url); }
+    catch { setStatus('disconnected', 'Streamer.bot unavailable'); setTimeout(connect, 4000); return; }
+    const subscribe = () => {
+      socket.send(JSON.stringify({ request: 'Subscribe', id: 'odinheim-christmas-tree', events: {
+        Twitch: ['Follow','Sub','ReSub','GiftSub','GiftBomb','Cheer'],
+        Kick: ['Follow','Subscription','Resubscription','GiftSubscription','MassGiftSubscription','KicksGifted'],
+        StreamElements: ['Tip']
+      } }));
+    };
+    socket.addEventListener('open', () => setStatus('connected', 'Streamer.bot connected'));
+    socket.addEventListener('message', async (event) => {
+      try {
+        const message = JSON.parse(event.data);
+        if (message.event) { onEvent(message); return; }
+        // Streamer.bot greets each WebSocket with Hello. Subscribe directly if
+        // authentication is off; otherwise follow its documented SHA-256 challenge.
+        if (message.request === 'Hello') {
+          if (message.authentication && wsPassword) {
+            const enc = new TextEncoder();
+            const toBase64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+            const secret = toBase64(await crypto.subtle.digest('SHA-256', enc.encode(wsPassword + message.authentication.salt)));
+            const answer = toBase64(await crypto.subtle.digest('SHA-256', enc.encode(secret + message.authentication.challenge)));
+            socket.send(JSON.stringify({ request: 'Authenticate', id: 'odinheim-tree-auth', authentication: answer }));
+          } else if (!message.authentication) subscribe();
+          else setStatus('disconnected', 'Add WS password in overlay URL');
+          return;
+        }
+        if (message.id === 'odinheim-tree-auth' && message.status === 'ok') subscribe();
+        if (message.id === 'odinheim-tree-auth' && message.status === 'error') setStatus('disconnected', 'Streamer.bot password rejected');
+        if (message.id === 'odinheim-christmas-tree' && message.status === 'error') setStatus('disconnected', 'Check Streamer.bot settings');
+      } catch { /* Ignore non-JSON WebSocket messages. */ }
+    });
+    socket.addEventListener('close', () => { setStatus('disconnected', 'Streamer.bot disconnected'); setTimeout(connect, 4000); });
+    socket.addEventListener('error', () => setStatus('disconnected', 'Streamer.bot unavailable'));
+  }
+  // Gentle snowfall; intentionally sparse so it stays behind gameplay.
+  const snow = document.getElementById('snow');
+  for (let i = 0; i < 22; i++) {
+    const flake = document.createElement('i');
+    flake.className = 'snowflake';
+    flake.style.setProperty('--x', `${Math.random() * 100}%`);
+    flake.style.setProperty('--size', `${2 + Math.random() * 3}px`);
+    flake.style.setProperty('--alpha', `${.22 + Math.random() * .35}`);
+    flake.style.setProperty('--duration', `${13 + Math.random() * 17}s`);
+    flake.style.setProperty('--delay', `${-Math.random() * 25}s`);
+    snow.appendChild(flake);
+  }
+  // Test by appending ?demo=1 and clicking the pill, or press T while interacting with the source.
+  if (demoMode) {
+    setStatus('demo', 'DEMO • click to test');
+    statusNode.classList.add('demo');
+    statusNode.addEventListener('click', () => ornament('Odinheim Friend', 'FOLLOWED ON TWITCH'));
+  } else {
+    connect();
+  }
+  window.addEventListener('keydown', (event) => {
+    if (event.key.toLowerCase() === 't' && (demoMode || event.altKey)) ornament('Odinheim Friend', 'FOLLOWED ON TWITCH');
+  });
+  // Expose a tiny test hook for local preview and automated checks.
+  window.christmasTreeTest = { ornament, normalize };
+})();
+</script>
+</body>
+</html>
