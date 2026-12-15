@@ -21,6 +21,7 @@
   .star-core { fill: #fff9db; }
   .ornament { transform-box: fill-box; transform-origin: center; pointer-events: none; }
   .ornament-drop { transform-box: fill-box; transform-origin: center; animation: arrive 1.05s cubic-bezier(.18,.8,.26,1.18) both; }
+  .ornament-drop.initial { animation: none; }
   .ornament-ball { stroke: rgba(255,255,255,.76); stroke-width: 2; filter: url(#ballShadow); }
   .ornament-glint { fill: rgba(255,255,255,.78); }
   .ornament-cap { fill: #e5c56d; stroke: #997739; stroke-width: 1.5; }
@@ -97,10 +98,13 @@
   const colors = ['redGlass', 'goldGlass', 'blueGlass', 'violetGlass'];
   // Positions are SVG coordinates, distributed from the top branches to the skirt.
   const spots = [
-    [300,190],[270,237],[331,242],[235,300],[300,318],[365,300],
-    [190,376],[260,392],[338,394],[410,374],[150,461],[220,476],
-    [300,488],[380,476],[450,460],[110,548],[190,555],[270,570],
-    [350,570],[430,555],[490,544]
+    [300,190],
+    [270,237],[331,242],
+    [235,300],[300,318],[365,300],
+    [200,365],[265,385],[335,385],[400,365],
+    [165,433],[225,453],[300,464],[375,453],[435,433],
+    [125,500],[190,515],[255,530],[345,530],[410,515],[475,500],
+    [90,565],[160,580],[230,594],[300,602],[370,594],[440,580],[510,565]
   ];
   const placed = [];
   let nextSpot = 0;
@@ -127,17 +131,17 @@
     for (const [key, value] of Object.entries(attrs)) if (value !== undefined && value !== null) el.setAttribute(key, value);
     return el;
   }
-  function ornament(name, detail, color) {
+  function ornament(name, detail, color, options = {}) {
     name = safeName(name);
     const [x, y] = spots[nextSpot % spots.length];
-    const group = makeSvg('g', { class: 'ornament newest', transform: `translate(${x} ${y})`, 'aria-label': `${name} ornament` });
-    const drop = makeSvg('g', { class: 'ornament-drop' });
+    const group = makeSvg('g', { class: options.static ? 'ornament' : 'ornament newest', transform: `translate(${x} ${y})`, 'aria-label': `${name} ornament` });
+    const drop = makeSvg('g', { class: options.static ? 'ornament-drop initial' : 'ornament-drop' });
     const loop = makeSvg('path', { class: 'ornament-loop', d: 'M-5 -25 C-5 -38 5 -38 5 -25' });
     const cap = makeSvg('rect', { class: 'ornament-cap', x: '-7', y: '-26', width: '14', height: '8', rx: '2' });
-    const ball = makeSvg('circle', { class: 'ornament-ball', cx: '0', cy: '0', r: '25', fill: `url(#${color || colors[(nextSpot + placed.length) % colors.length]})` });
-    const glint = makeSvg('ellipse', { class: 'ornament-glint', cx: '-9', cy: '-11', rx: '5', ry: '8', transform: 'rotate(28 -9 -11)' });
-    const labelBack = makeSvg('path', { d: 'M-23 -5 Q0 -10 23 -5 L21 9 Q0 15 -21 9 Z', fill: 'rgba(35,25,20,.45)' });
-    const label = makeSvg('text', { class: 'ornament-name', x: '0', y: '2', 'font-size': name.length > 12 ? '7' : name.length > 9 ? '8' : name.length > 6 ? '9' : '10', textLength: name.length > 8 ? '39' : undefined, lengthAdjust: 'spacingAndGlyphs' });
+    const ball = makeSvg('circle', { class: 'ornament-ball', cx: '0', cy: '0', r: '23', fill: `url(#${color || colors[nextSpot % colors.length]})` });
+    const glint = makeSvg('ellipse', { class: 'ornament-glint', cx: '-8', cy: '-10', rx: '4', ry: '7', transform: 'rotate(28 -8 -10)' });
+    const labelBack = makeSvg('path', { d: 'M-21 -5 Q0 -10 21 -5 L19 9 Q0 15 -19 9 Z', fill: 'rgba(35,25,20,.45)' });
+    const label = makeSvg('text', { class: 'ornament-name', x: '0', y: '2', 'font-size': name.length > 12 ? '7' : name.length > 9 ? '8' : name.length > 6 ? '9' : '10', textLength: name.length > 8 ? '36' : undefined, lengthAdjust: 'spacingAndGlyphs' });
     label.textContent = name;
     drop.append(loop, cap, ball, glint, labelBack, label);
     group.appendChild(drop);
@@ -154,7 +158,19 @@
       old.style.transform += ' scale(.3)';
       setTimeout(() => old.remove(), 500);
     }
-    showToast(name, detail);
+    if (!options.silent) showToast(name, detail);
+  }
+  async function preloadCurrentSubscribers() {
+    try {
+      const response = await fetch('/api/current-subs', { cache: 'no-store' });
+      if (!response.ok) return;
+      const roster = await response.json();
+      if (!Array.isArray(roster.names)) return;
+      // The tree has 28 name-sized spots; display the most recently listed names.
+      roster.names.slice(-spots.length).forEach((name) => {
+        ornament(name, 'CURRENT SUBSCRIBER', undefined, { silent: true, static: true });
+      });
+    } catch { /* A missing roster file simply means the tree starts bare. */ }
   }
   function getName(data, preferTarget = false) {
     const candidates = preferTarget
@@ -243,13 +259,16 @@
     snow.appendChild(flake);
   }
   // Test by appending ?demo=1 and clicking the pill, or press T while interacting with the source.
-  if (demoMode) {
-    setStatus('demo', 'DEMO • click to test');
-    statusNode.classList.add('demo');
-    statusNode.addEventListener('click', () => ornament('Odinheim Friend', 'FOLLOWED ON TWITCH'));
-  } else {
-    connect();
-  }
+  (async () => {
+    await preloadCurrentSubscribers();
+    if (demoMode) {
+      setStatus('demo', 'DEMO • click to test');
+      statusNode.classList.add('demo');
+      statusNode.addEventListener('click', () => ornament('Odinheim Friend', 'FOLLOWED ON TWITCH'));
+    } else {
+      connect();
+    }
+  })();
   window.addEventListener('keydown', (event) => {
     if (event.key.toLowerCase() === 't' && (demoMode || event.altKey)) ornament('Odinheim Friend', 'FOLLOWED ON TWITCH');
   });

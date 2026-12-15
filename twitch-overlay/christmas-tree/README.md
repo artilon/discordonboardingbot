@@ -12,6 +12,12 @@ No subscription or paid service is needed. The page connects directly to Streame
 
 If Windows says Node is missing, install the free Node.js LTS version once, then double-click the file again.
 
+## Add people who are already subscribed
+
+In the same `christmas-tree` folder, open `current-subs.txt` in Notepad and put one existing subscriber's display name on each line. Save it; blank lines and lines starting with `#` are ignored. If you only see `current-subs.txt.example`, make a copy and name the copy `current-subs.txt` first.
+
+The overlay reads that list whenever it loads. After editing, right-click its OBS Browser Source and choose **Refresh** (you do not need to restart the server). Those names appear quietly as ornaments; new follows/subs/tips still animate in as they happen. The tree has room for **28 named ornaments** at once; if the list has more than 28 names, it shows the last 28 lines.
+
 ## 2. Connect Streamer.bot
 
 Install/open Streamer.bot (free), then connect the platform accounts you stream on:
@@ -47,5 +53,5 @@ Click the `DEMO • click to test` pill to place a sample ornament. Remove `?dem
 - Tips appear only if your StreamElements account is connected in Streamer.bot and the tip is received by StreamElements.
 - Follow/sub/cheer events come from the platform account connected in Streamer.bot. Kick's API can sometimes deliver events with a delay.
 - Names are drawn as text (not HTML), limited to 24 characters, and no tip message is displayed.
-- All ornaments are cleared when the Browser Source reloads; there is no account or event data uploaded by this overlay.
+- The names in `current-subs.txt` are restored each time the Browser Source loads. Live event ornaments are temporary and clear on reload; there is no account or event data uploaded by this overlay.
 - The server is bound to `127.0.0.1` only, so it is not exposed to the internet.
