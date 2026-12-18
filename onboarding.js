@@ -436,7 +436,7 @@ const config = {
   geMappingFetcher: null,             // Optional override for testing GE /mapping fetches
   geLatestPriceFetcher: null,         // Optional override for testing GE /latest price fetches
   dropRateFetcher: null,              // Optional override for testing OSRS Wiki drop-rate (Bucket API) fetches
-  twitchPollIntervalMs: 5 * 60 * 1000,    // Check Twitch for a live-status change every 5 minutes
+  twitchPollIntervalMs: 5 * 60 * 1000,    // Initial/offline delay; live checks then use 15 and 30 minutes
   twitchStreamFetcher: null,          // Optional override for testing Twitch API fetches
   // Once the live alert is posted, the preview image is also refreshed on a
   // slower cadence even when the title hasn't changed, so a multi-hour
@@ -10031,7 +10031,7 @@ async function handleInteraction(interaction) {
 // Posts a no-ping "now live" announcement to the same channel as the Weekly
 // Recap and Rank-Up congrats messages whenever the configured Twitch channel
 // goes live. Polling-based (no public webhook endpoint required) — checks
-// every `config.twitchPollIntervalMs` (default 5min) via Twitch's Helix API.
+// via Twitch's Helix API: five-minute discovery, then 15/30-minute live checks.
 const TWITCH_COLOR = 0x9146ff; // Twitch brand purple
 const TWITCH_EMOJI = "<:twitch:1571618429168001146>"; // custom server emoji shown next to Twitch links in live alerts
 
@@ -10308,8 +10308,8 @@ function isTwitchConfigured() {
 }
 
 async function checkTwitchLiveStatus() {
-  if (twitchPollInFlight) return;
-  if (!isTwitchConfigured()) return;
+  if (twitchPollInFlight) return false;
+  if (!isTwitchConfigured()) return false;
   twitchPollInFlight = true;
   try {
     const status = withPeakViewers(config.twitchLiveState, await fetchTwitchLiveStatus(TWITCH_USERNAME));
@@ -10335,7 +10335,7 @@ async function checkTwitchLiveStatus() {
         lastViewerCount: status?.live ? (status.viewerCount ?? null) : null,
       };
       await reconcileLiveAlerts();
-      return;
+      return true;
     }
 
     if (shouldAlert) {
@@ -10368,8 +10368,10 @@ async function checkTwitchLiveStatus() {
     } else {
       config.twitchLiveState = nextState;
     }
+    return true;
   } catch (err) {
     console.error("[TwitchAlert] Could not check live status:", err.message);
+    return false;
   } finally {
     twitchPollInFlight = false;
   }
@@ -10424,33 +10426,27 @@ async function primeTwitchLiveState() {
   }
 }
 
-let twitchPollTimer = null;
+let twitchPollScheduler = null;
 
 function startTwitchLiveLoop() {
   if (!isTwitchConfigured()) {
-    console.warn("[TwitchAlert] TWITCH_CLIENT_ID / TWITCH_CLIENT_SECRET / TWITCH_USERNAME not fully set — live alerts disabled until configured.");
+    console.warn("[TwitchAlert] Credentials not fully set — live alerts disabled until configured.");
     return;
   }
-  if (twitchPollTimer) clearInterval(twitchPollTimer);
-  console.log(`[TwitchAlert] Polling Twitch for ${TWITCH_USERNAME}'s live status every ${config.twitchPollIntervalMs / 1000}s.`);
-  // Run the first check right away instead of waiting a full poll interval
-  // after startup — otherwise a stream that's already live (and whose alert
-  // message primeTwitchLiveState() just recovered) would sit stale for up to
-  // twitchPollIntervalMs before getting its first refresh, and a brand new
-  // "went live" while the bot was offline would take just as long to post.
-  checkTwitchLiveStatus().catch((e) => console.error("[TwitchAlert] Initial poll error:", e.message));
-  twitchPollTimer = setInterval(() => {
-    checkTwitchLiveStatus().catch((e) => console.error("[TwitchAlert] Poll error:", e.message));
-  }, config.twitchPollIntervalMs);
-  if (typeof twitchPollTimer.unref === "function") twitchPollTimer.unref();
+  stopTwitchLiveLoop();
+  twitchPollScheduler = require("./stream-poll-scheduler").createStreamPollScheduler({
+    poll: checkTwitchLiveStatus,
+    sessionId: () => config.twitchLiveState.wasLive ? config.twitchLiveState.lastAlertedStreamId : null,
+    offlineDelayMs: config.twitchPollIntervalMs,
+    onError: error => console.error("[TwitchAlert] Poll error:", error.message),
+  });
+  console.log("[TwitchAlert] Checks: 5 minutes until live, then 15 minutes, then every 30 minutes.");
+  twitchPollScheduler.start();
 }
 
-/** Stops the recurring poll (used by tests to avoid leaking timers across files; also handy for a clean shutdown). */
 function stopTwitchLiveLoop() {
-  if (twitchPollTimer) {
-    clearInterval(twitchPollTimer);
-    twitchPollTimer = null;
-  }
+  twitchPollScheduler?.stop();
+  twitchPollScheduler = null;
 }
 
 // ================= KICK LIVE ALERT =================
@@ -10611,8 +10607,8 @@ function isKickConfigured() {
 }
 
 async function checkKickLiveStatus() {
-  if (kickPollInFlight) return;
-  if (!isKickConfigured()) return;
+  if (kickPollInFlight) return false;
+  if (!isKickConfigured()) return false;
   kickPollInFlight = true;
   try {
     const status = withPeakViewers(config.kickLiveState, await fetchKickLiveStatus(KICK_USERNAME));
@@ -10633,7 +10629,7 @@ async function checkKickLiveStatus() {
         lastViewerCount: status?.live ? (status.viewerCount ?? null) : null,
       };
       await reconcileLiveAlerts();
-      return;
+      return true;
     }
 
     if (shouldAlert) {
@@ -10666,8 +10662,10 @@ async function checkKickLiveStatus() {
     } else {
       config.kickLiveState = nextState;
     }
+    return true;
   } catch (err) {
     console.error("[KickAlert] Could not check live status:", err.message);
+    return false;
   } finally {
     kickPollInFlight = false;
   }
@@ -10708,30 +10706,27 @@ async function primeKickLiveState() {
   }
 }
 
-let kickPollTimer = null;
+let kickPollScheduler = null;
 
 function startKickLiveLoop() {
   if (!isKickConfigured()) {
-    console.warn("[KickAlert] KICK_CLIENT_ID / KICK_CLIENT_SECRET / KICK_USERNAME not fully set — live alerts disabled until configured.");
+    console.warn("[KickAlert] Credentials not fully set — live alerts disabled until configured.");
     return;
   }
-  if (kickPollTimer) clearInterval(kickPollTimer);
-  console.log(`[KickAlert] Polling Kick for ${KICK_USERNAME}'s live status every ${config.kickPollIntervalMs / 1000}s.`);
-  // Same as Twitch: run the first check immediately rather than waiting a
-  // full poll interval after startup.
-  checkKickLiveStatus().catch((e) => console.error("[KickAlert] Initial poll error:", e.message));
-  kickPollTimer = setInterval(() => {
-    checkKickLiveStatus().catch((e) => console.error("[KickAlert] Poll error:", e.message));
-  }, config.kickPollIntervalMs);
-  if (typeof kickPollTimer.unref === "function") kickPollTimer.unref();
+  stopKickLiveLoop();
+  kickPollScheduler = require("./stream-poll-scheduler").createStreamPollScheduler({
+    poll: checkKickLiveStatus,
+    sessionId: () => config.kickLiveState.wasLive ? config.kickLiveState.lastAlertedStreamId : null,
+    offlineDelayMs: config.kickPollIntervalMs,
+    onError: error => console.error("[KickAlert] Poll error:", error.message),
+  });
+  console.log("[KickAlert] Checks: 5 minutes until live, then 15 minutes, then every 30 minutes.");
+  kickPollScheduler.start();
 }
 
-/** Stops the recurring poll (used by tests to avoid leaking timers across files; also handy for a clean shutdown). */
 function stopKickLiveLoop() {
-  if (kickPollTimer) {
-    clearInterval(kickPollTimer);
-    kickPollTimer = null;
-  }
+  kickPollScheduler?.stop();
+  kickPollScheduler = null;
 }
 
 // ================= COMBINED TWITCH + KICK LIVE ALERT =================
