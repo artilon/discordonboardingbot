@@ -367,7 +367,7 @@ const OFFLINE_STATUS = { live: false };
     check("the Kick search correctly finds the Kick alert once it exists", foundForKickNow?.id === "fake-message-2");
   }
 
-  // ================= startKickLiveLoop: the first check runs immediately on startup =================
+  // Initial checks now wait five minutes; fake-clock cadence tests cover subsequent checks.
   {
     const loopChannel = makeFakeChannel(bot.WEEKLY_RECAP_CHANNEL_ID);
     bot.client.channels.fetch = async (id) => (id === bot.WEEKLY_RECAP_CHANNEL_ID ? loopChannel : makeFakeChannel());
@@ -378,8 +378,8 @@ const OFFLINE_STATUS = { live: false };
     bot.startKickLiveLoop();
     await new Promise((resolve) => setImmediate(resolve));
     check(
-      "starting the poll loop posts the first alert right away, without waiting for the poll interval to elapse",
-      loopChannel._sent.length === 1
+      "starting the poll loop waits for the initial delay before posting",
+      loopChannel._sent.length === 0
     );
 
     bot.stopKickLiveLoop();
