@@ -606,6 +606,7 @@ const client = new Client({
   // just ignoring them.
   intents: [
     GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildModeration,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
@@ -6993,6 +6994,13 @@ const SERVER_PRIVACY_CATEGORIES = {
   },
 };
 
+// Enabled at real startup; unit tests can continue exercising the existing
+// pure permission helpers without requiring a live Discord audit log.
+let manualPermissionGuard = null;
+async function canAutomateChannelPermissions(channel) {
+  return !manualPermissionGuard || await manualPermissionGuard.canManage(channel);
+}
+
 /** Builds the role/user overwrite rows for one static rule. */
 function buildStaticOverwriteRows(guild, rule) {
   const rows = [];
@@ -7025,6 +7033,7 @@ function buildStaticOverwriteRows(guild, rule) {
  * dynamic verification gates managed elsewhere and must survive this reset.
  */
 async function applyStaticRuleToChannel(channel, rule) {
+  if (!await canAutomateChannelPermissions(channel)) return;
   const staticRows = buildStaticOverwriteRows(channel.guild, rule);
   const staticIds = new Set(staticRows.map((r) => r.id));
 
@@ -7122,6 +7131,7 @@ async function ensureSendPollsGrants(guild) {
       console.warn(`[ServerPrivacy] Send Polls grant channel ${channelId} not found — skipping.`);
       continue;
     }
+    if (!await canAutomateChannelPermissions(channel)) continue;
     for (const roleId of roleIds) {
       if (!roleId) continue;
       const current = channel.permissionOverwrites.cache.get(roleId);
@@ -7190,6 +7200,7 @@ async function setMemberChannelAllow(channel, memberId, allowed, reason) {
   // Some cached channels (e.g. certain voice/category states) have no
   // permissionOverwrites object — there's nothing to override on them.
   if (!channel.permissionOverwrites) return;
+  if (!await canAutomateChannelPermissions(channel)) return;
   const current = channel.permissionOverwrites.cache.get(memberId);
   if (allowed) {
     if (current && current.allow.has(PermissionFlagsBits.ViewChannel) && !current.deny.has(PermissionFlagsBits.ViewChannel)) return;
@@ -7219,6 +7230,7 @@ async function setMemberChannelBlock(channel, memberId, blocked, reason) {
   // Some cached channels (e.g. certain voice/category states) have no
   // permissionOverwrites object — there's nothing to override on them.
   if (!channel.permissionOverwrites) return;
+  if (!await canAutomateChannelPermissions(channel)) return;
   const current = channel.permissionOverwrites.cache.get(memberId);
   if (blocked) {
     if (current && current.deny.has(PermissionFlagsBits.ViewChannel) && !current.allow.has(PermissionFlagsBits.ViewChannel)) return;
@@ -11021,7 +11033,21 @@ function adoptCombinedAlertMessage(message) {
 }
 
 // ================= WIRING =================
+client.on(Events.ChannelUpdate, (oldChannel, newChannel) => {
+  if (!newChannel.guild || !manualPermissionGuard) return;
+  const fingerprint = channel => JSON.stringify([...(channel.permissionOverwrites?.cache?.values() || [])]
+    .map(ow => [ow.id, String(ow.allow.bitfield), String(ow.deny.bitfield)]).sort((a, b) => a[0].localeCompare(b[0])));
+  if (fingerprint(oldChannel) !== fingerprint(newChannel)) manualPermissionGuard.invalidate(newChannel.guild.id);
+});
+client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => {
+  manualPermissionGuard?.onAudit(entry, guild);
+});
 client.once(Events.ClientReady, async () => {
+  manualPermissionGuard = require("./manual-channel-permissions").createManualPermissionGuard({
+    ownerId: SERVER_LOGS_OWNER_USER_ID,
+    file: require("node:path").join(__dirname, "data", "manual-channel-permissions.json"),
+  });
+  for (const guild of client.guilds.cache.values()) manualPermissionGuard.initialize(guild.id);
   console.log(`[Heimdall] Logged in as ${client.user.tag}`);
   require("./staff-directory").startStaffDirectory(client, { getSupabase });
   try {
