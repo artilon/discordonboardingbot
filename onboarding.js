@@ -63,6 +63,7 @@ const {
   UserSelectMenuBuilder,
 } = require("discord.js");
 const { createClient } = require("@supabase/supabase-js");
+const { isExcludedChannelOverwriteUser, removeExcludedChannelOverwrite, cleanupExcludedChannelOverwrites } = require("./channel-overwrite-cleanup");
 
 // ================= CONFIG =================
 const BOT_TOKEN = process.env.BOT_TOKEN;
@@ -7038,7 +7039,7 @@ async function applyStaticRuleToChannel(channel, rule) {
   const staticIds = new Set(staticRows.map((r) => r.id));
 
   const preserved = channel.permissionOverwrites.cache
-    .filter((ow) => ow.type === OverwriteType.Member && !staticIds.has(ow.id))
+    .filter((ow) => ow.type === OverwriteType.Member && !staticIds.has(ow.id) && !isExcludedChannelOverwriteUser(ow.id))
     .map((ow) => ({ id: ow.id, type: OverwriteType.Member, allow: ow.allow.bitfield, deny: ow.deny.bitfield }));
 
   await channel.permissionOverwrites.set([...staticRows, ...preserved], "Automatic server privacy sync");
@@ -7197,6 +7198,12 @@ async function syncOsrsRoleForMember(member) {
  * Staff/Leader roles at all. Skips the API call if it's already correct.
  */
 async function setMemberChannelAllow(channel, memberId, allowed, reason) {
+  // Explicit owner cleanup takes precedence even on manually managed channels.
+  if (isExcludedChannelOverwriteUser(memberId)) {
+    await removeExcludedChannelOverwrite(channel).catch(error =>
+      console.error(`[OverwriteCleanup] Failed user=${memberId} channel=${channel.id}: ${error.message}`));
+    return;
+  }
   // Some cached channels (e.g. certain voice/category states) have no
   // permissionOverwrites object — there's nothing to override on them.
   if (!channel.permissionOverwrites) return;
@@ -7227,6 +7234,12 @@ async function setMemberChannelAllow(channel, memberId, allowed, reason) {
  * it's already correct.
  */
 async function setMemberChannelBlock(channel, memberId, blocked, reason) {
+  // Explicit owner cleanup takes precedence even on manually managed channels.
+  if (isExcludedChannelOverwriteUser(memberId)) {
+    await removeExcludedChannelOverwrite(channel).catch(error =>
+      console.error(`[OverwriteCleanup] Failed user=${memberId} channel=${channel.id}: ${error.message}`));
+    return;
+  }
   // Some cached channels (e.g. certain voice/category states) have no
   // permissionOverwrites object — there's nothing to override on them.
   if (!channel.permissionOverwrites) return;
@@ -7356,6 +7369,7 @@ async function runServerPrivacySync() {
   serverPrivacySyncInFlight = true;
   try {
     for (const guild of client.guilds.cache.values()) {
+      await cleanupExcludedChannelOverwrites(guild);
       await applyServerPrivacyConfig(guild);
       // After the static sync (whose wholesale set() would wipe them), so
       // the Send Polls grants are re-applied in the same cycle.
@@ -11049,6 +11063,7 @@ client.once(Events.ClientReady, async () => {
   });
   for (const guild of client.guilds.cache.values()) manualPermissionGuard.initialize(guild.id);
   console.log(`[Heimdall] Logged in as ${client.user.tag}`);
+  for (const guild of client.guilds.cache.values()) await cleanupExcludedChannelOverwrites(guild);
   require("./staff-directory").startStaffDirectory(client, { getSupabase });
   try {
     await registerUploadRosterCommand();
