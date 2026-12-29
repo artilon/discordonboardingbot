@@ -2,7 +2,7 @@
 // upload a new member list." Two things are tested here:
 //
 //   1. calculateTenureProgression() is a pure, stateless replay from
-//      joined_date to "as of now" — it does NOT require a roster re-upload
+//      joined_date to "as of now" — it does NOT require a roster re-sync
 //      to reflect newly-elapsed tenure. Calling it again later with a later
 //      `asOfDate` must show growth on its own.
 //   2. isRankSyncDue() — the new 60-second heartbeat check that decides

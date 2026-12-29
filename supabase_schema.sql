@@ -64,12 +64,49 @@ update public.clan_members
    and bonus_xp  = 0
    and xp        > 0;
 
--- 2. Staging table for easy CSV uploads from in-game clan list exports
-create table if not exists public.roster_upload (
-  id bigserial primary key,
+-- 2. Wise Old Man mirror — the bot's local copy of the WOM group member list.
+--    `wom_group_members` exactly mirrors the last successfully fetched
+--    GET https://api.wiseoldman.net/v2/groups/<id> memberships (one row per
+--    current WOM member). Rows that disappear from WOM are deleted from the
+--    mirror on the next successful sync; `first_seen_at` is preserved across
+--    syncs so the mirror also records when each member first appeared.
+--    `wom_sync_state` is a single-row (id = 1) record of the last sync attempt
+--    so staff can see at a glance whether the mirror is current and what the
+--    last error was. `clan_members` remains the XP/rank system of record —
+--    the mirror is never read for tenure math, only written as an audit copy.
+--
+--    NOTE: the old manual CSV-upload staging table (`roster_upload`) was
+--    retired in December 2026 when the roster source moved to Wise Old Man.
+--    It is intentionally NOT created here anymore. Existing databases keep
+--    their old table (harmless — the bot no longer reads or writes it); once
+--    the WOM sync below has run cleanly you can drop it by hand with:
+--      drop table if exists public.roster_upload;
+create table if not exists public.wom_group_members (
+  group_id bigint not null,
+  player_id bigint not null,
   rsn text not null,
-  joined_date text not null,
-  uploaded_at timestamptz not null default now()
+  username text,
+  role text,
+  client_sync_joined_at timestamptz,
+  wom_created_at timestamptz,
+  wom_updated_at timestamptz,
+  first_seen_at timestamptz not null default now(),
+  last_seen_at timestamptz not null default now(),
+  primary key (group_id, player_id)
+);
+
+create index if not exists idx_wom_group_members_rsn on public.wom_group_members (lower(rsn));
+
+create table if not exists public.wom_sync_state (
+  id integer primary key check (id = 1),
+  group_id bigint not null,
+  last_attempt_at timestamptz,
+  last_success_at timestamptz,
+  last_member_count integer,
+  last_error text,
+  last_added_count integer not null default 0,
+  last_left_count integer not null default 0,
+  updated_at timestamptz not null default now()
 );
 
 -- 3. Audit log table for XP awards, rank-ups, and clan departures
@@ -242,7 +279,8 @@ create index if not exists idx_recruitment_drive_submissions_recruiter on public
 
 -- Disable RLS so the bot can read/write freely
 alter table public.clan_members disable row level security;
-alter table public.roster_upload disable row level security;
+alter table public.wom_group_members disable row level security;
+alter table public.wom_sync_state disable row level security;
 alter table public.xp_rank_logs disable row level security;
 alter table public.clan_growth_history disable row level security;
 alter table public.weekly_events disable row level security;
@@ -251,7 +289,9 @@ alter table public.weekly_recap_snapshots disable row level security;
 alter table public.recruitment_drive_threads disable row level security;
 alter table public.recruitment_drive_submissions disable row level security;
 
--- 5. Enable Realtime on clan_members, roster_upload, and clan_growth_history
+-- 5. Enable Realtime on clan_members and clan_growth_history
+--    (The Wise Old Man mirror needs no Realtime: the bot is its only writer
+--    and refreshes it by polling the WOM API, so there is nothing to push.)
 do $$
 begin
   if not exists (
@@ -259,13 +299,6 @@ begin
     where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'clan_members'
   ) then
     alter publication supabase_realtime add table public.clan_members;
-  end if;
-
-  if not exists (
-    select 1 from pg_publication_tables
-    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'roster_upload'
-  ) then
-    alter publication supabase_realtime add table public.roster_upload;
   end if;
 
   if not exists (

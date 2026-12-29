@@ -1,9 +1,9 @@
 // One-off maintenance script: force-deletes a single stuck Discord message
 // by channel ID + message ID, using the bot's own token/permissions.
 //
-// Why this exists: occasionally a message a user uploaded (e.g. a clan
-// roster file in the Rank List channel) doesn't get cleaned up by the bot's
-// normal auto-delete step, and even Owner/Leader accounts can't remove it
+// Why this exists: occasionally a bot message (e.g. a leftover one in the
+// Rank List channel) doesn't get cleaned up by the bot's normal auto-delete
+// step, and even Owner/Leader accounts can't remove it
 // themselves from the channel's permission setup. The bot's own role can
 // always manage its channels, so this script does the deletion directly
 // through the same bot identity instead of relying on the live process to

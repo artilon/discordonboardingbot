@@ -19,7 +19,12 @@
 //   These buttons ONLY ever add the verified role. They never remove any role.
 //
 // Clan Ranking System (Supabase-backed):
-//   - Reads clan members (RSN + joined_date) from Supabase (`clan_members` and `roster_upload`).
+//   - Reads the clan member list from Wise Old Man (GET /v2/groups/<id>),
+//     mirrors it into Supabase (`wom_group_members`), and reconciles it into
+//     `clan_members` (RSN + joined_date). Leaders keep WOM current with the
+//     RuneLite plugin; the bot polls WOM automatically (plus a manual
+//     "Sync from Wise Old Man" button). A member who disappears from WOM is
+//     marked as having left and alerted exactly like before.
 //   - Automatically calculates time in clan from `joined_date` to current date and awards
 //     progressive Rank XP for Weekly (2,500 x rank multiplier), Monthly (10,000), and Yearly (100,000)
 //     tenure milestones.
@@ -96,6 +101,41 @@ const KICK_USERNAME = process.env.KICK_USERNAME;
 // 120/min. Not required — !pets works fine without it at low clan-chat volume.
 const RUNEPROFILE_API_KEY = process.env.RUNEPROFILE_API_KEY || null;
 
+// Wise Old Man roster sync — the clan member list now comes from WOM instead
+// of manual CSV uploads. The bot polls GET /v2/groups/<id> (GroupDetails,
+// which includes the full memberships list) and mirrors it into Supabase.
+// Per the WOM API docs (https://docs.wiseoldman.net, current Dec 2026):
+//   - Base URL is https://api.wiseoldman.net/v2; no auth is required for
+//     public group details, but a User-Agent header is expected (without one
+//     WOM may IP-ban the caller) and an optional `x-api-key` raises limits.
+//   - Rate limits without a key are 20/min, 500/hr, 3,000/day. Polling once
+//     per 30-minute rank sync (~48/day) is far inside those limits.
+//   - Each membership carries `clientSyncJoinedAt` (the in-game clan join
+//     date, set when a leader syncs via the RuneLite plugin) and `createdAt`
+//     (when the player was added to the WOM group). The former is the
+//     authoritative joined_date; the latter is only a fallback for members
+//     who have never been plugin-synced.
+// WOM_GROUP_ID defaults to the clan's group (27433); override via env if the
+// group ever changes. WOM_API_KEY / WOM_USER_AGENT are optional.
+const WOM_GROUP_ID = Number(process.env.WOM_GROUP_ID) || 27433;
+const WOM_API_BASE = (process.env.WOM_API_BASE || "https://api.wiseoldman.net/v2").replace(/\/+$/, "");
+const WOM_API_KEY = process.env.WOM_API_KEY || null;
+const WOM_USER_AGENT = process.env.WOM_USER_AGENT || "Heimdall-Discord-Bot";
+const WOM_FETCH_TIMEOUT_MS = 15000;
+// After a successful WOM fetch, a second sync requested within this window
+// reuses the fresh result instead of fetching again (so the manual
+// "Sync from Wise Old Man" button + the rank-sync pass it triggers only ever
+// hit the WOM API once). The 30-minute heartbeat always fetches fresh.
+const WOM_SYNC_FRESHNESS_MS = 90 * 1000;
+// Safety rail: a single sync that would mark this many members as having left
+// (all of them at once, or over half an active roster of 20+) is treated as a
+// suspicious payload rather than a real exodus — the roster is left untouched
+// and staff are told to check the WOM group. Set
+// WOM_ALLOW_MASS_DEPARTURES=true to bypass it for a genuine mass exit.
+const WOM_MASS_DEPARTURE_MIN = 10;
+const WOM_MASS_DEPARTURE_RATIO = 0.5;
+const WOM_ALLOW_MASS_DEPARTURES = /^(1|true|yes)$/i.test(String(process.env.WOM_ALLOW_MASS_DEPARTURES || ""));
+
 const UNVERIFIED_ROLE_ID    = "1547278787815804928";
 const CLAN_MEMBER_ROLE_ID   = "1546403975656505354";
 const OSRS_ROLE_ID          = "1546412132822810744";
@@ -111,8 +151,12 @@ const JR_STAFF_ROLE_ID         = "1546403383752134656";
 const VERIFIED_LEADER_ROLE_ID  = "1559994620442710097";
 const VERIFIED_STAFF_ROLE_ID   = "1559997317325656094";
 
-// Roles allowed to upload the clan roster through the bot
-const ROSTER_UPLOAD_ROLE_IDS = [
+// Roles allowed to manage clan systems that need a leader's hand: forcing a
+// Wise Old Man roster sync from the Rank List, and managing the Recruitment
+// Drive leaderboard. (Manual roster uploads were retired in Dec 2026 — the
+// roster now comes from Wise Old Man — but the same leader gate still applies
+// to the manual WOM sync button.)
+const STAFF_MANAGE_ROLE_IDS = [
   OWNER_ROLE_ID,
   CO_OWNER_ROLE_ID,
   VERIFIED_LEADER_ROLE_ID,
@@ -432,6 +476,7 @@ const config = {
   growthChartRange: "all",            // "30d" | "6m" | "all"
   rankListPage: 0,                    // 0-indexed; which 20-member page of the Rank List is shown
   supabase: null,                     // Initialized on startup or injected for tests
+  womGroupFetcher: null,              // Optional override for testing Wise Old Man group fetches (groupId) => GroupDetails
   hiscoreFetcher: null,               // Optional override for testing OSRS HiScores fetches
   geMappingFetcher: null,             // Optional override for testing GE /mapping fetches
   geLatestPriceFetcher: null,         // Optional override for testing GE /latest price fetches
@@ -524,10 +569,11 @@ const ID = {
   ORIENT_STAFF:  "orient_staff",
   // Ranking system custom IDs
   RANK_LIST_REFRESH: "rank_list_refresh",
+  WOM_SYNC_BTN:      "wom_sync_btn",
+  // Legacy manual-upload button. Kept ONLY so a click on a stale Rank List
+  // message (posted before the WOM migration) gets a helpful "retired"
+  // reply instead of silence. The button itself is no longer posted.
   ROSTER_UPLOAD_BTN: "roster_upload_btn",
-  ROSTER_PASTE_BTN:  "roster_paste_btn",
-  ROSTER_MODAL:      "roster_modal",
-  ROSTER_INPUT:      "roster_input",
   GROWTH_RANGE_30D:  "growth_range_30d",
   GROWTH_RANGE_6M:   "growth_range_6m",
   GROWTH_RANGE_ALL:  "growth_range_all",
@@ -599,12 +645,12 @@ const client = new Client({
   // GuildMembers and MessageContent are both privileged intents — each one must be
   // enabled in the Developer Portal (Bot tab -> Privileged Gateway Intents).
   //
-  // MessageContent is required so the bot can actually see `message.attachments`
-  // (and `message.content`) on normal guild messages — e.g. the clan roster
-  // .csv/.txt file a Leader drops in a channel. Without it, Discord silently
-  // strips attachments/content from any guild message that doesn't @-mention the
-  // bot and isn't a DM, which made roster-file uploads look like the bot was
-  // just ignoring them.
+  // MessageContent is required so the bot can actually see `message.content`
+  // (and `message.attachments`) on normal guild messages — e.g. the `!lvl` /
+  // `!kc` / `!pets` / `!log` stat commands in the OSRS stats channel. Without
+  // it, Discord silently strips content from any guild message that doesn't
+  // @-mention the bot and isn't a DM, which made those commands look like
+  // the bot was just ignoring them.
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildModeration,
@@ -5439,7 +5485,7 @@ async function getDiscordDisplayNameSet() {
       // member who hasn't triggered any other cache-filling event yet still
       // counts as "has Discord" right away, instead of needing to wait for
       // one. Explicit timeout: a busy moment right after a bulk roster
-      // import (lots of other Discord/Supabase calls in flight) shouldn't
+      // sync (lots of other Discord/Supabase calls in flight) shouldn't
       // let one slow fetch silently blank every `*` marker on the list.
       const members = await guild.members.fetch({ time: 30000 });
       addMemberDisplayNames(names, members);
@@ -5601,9 +5647,9 @@ function buildRankListPayload(members = [], asOfDate = new Date(), options = {})
       .setLabel("Refresh Rank List")
       .setStyle(ButtonStyle.Primary),
     new ButtonBuilder()
-      .setCustomId(ID.ROSTER_UPLOAD_BTN)
-      .setLabel("Upload Roster")
-      .setStyle(ButtonStyle.Danger),
+      .setCustomId(ID.WOM_SYNC_BTN)
+      .setLabel("Sync from Wise Old Man")
+      .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId(ID.GROWTH_RANGE_30D)
       .setLabel("Chart: 30 Days")
@@ -5715,6 +5761,10 @@ async function ensureRankListMessage(members, growthSnapshots) {
     label: "RankList",
     buttonIds: [
       ID.RANK_LIST_REFRESH,
+      ID.WOM_SYNC_BTN,
+      // Legacy upload button: included so a pre-migration Rank List message
+      // is still found and edited in place (dropping the retired button)
+      // instead of being orphaned while a duplicate is posted.
       ID.ROSTER_UPLOAD_BTN,
       ID.GROWTH_RANGE_30D,
       ID.GROWTH_RANGE_6M,
@@ -6039,7 +6089,7 @@ async function logMemberLeftToDiscord(member, staffUser = null) {
     totalXp: xp,
     oldRank: finalRank,
     newRank: null,
-    reason: staffUser ? `Departure confirmed by ${staffUser.tag || staffUser.username}` : "Member left the clan (removed from roster)",
+    reason: staffUser ? `Departure confirmed by ${staffUser.tag || staffUser.username}` : "Member left the clan (no longer on the Wise Old Man roster)",
     staffUserId: staffUser?.id ?? null,
     staffUserTag: staffUser ? (staffUser.tag || staffUser.username) : null,
   });
@@ -6063,68 +6113,149 @@ async function logMemberLeftToDiscord(member, staffUser = null) {
   await channel.send({ embeds: [embed] }).catch((e) => console.warn("[RankLog] Failed to post departure log:", e.message));
 }
 
-// ---- Supabase Roster Upload & Sync Engine ----
+// ---- Wise Old Man Roster Sync Engine ----
+// The clan roster now comes from Wise Old Man instead of manual CSV uploads.
+// Leaders keep the WOM group current with the RuneLite plugin; this bot
+// polls GET /v2/groups/<id> (GroupDetails, which embeds the full
+// memberships list — no pagination params exist for this endpoint), mirrors
+// the result into `wom_group_members`, and reconciles it into `clan_members`
+// so joins, renames, and departures flow through the exact same tenure-XP
+// and staff-alert machinery as before.
+
 /**
- * Parses CSV or plain-text clan roster exports (such as "AztecSoul,Minion,17-Oct-2026"
- * or "AztecSoul,2026-10-17") into deduplicated `{ rsn, joined_date }` rows.
+ * Maps a WOM GroupDetails payload to deduplicated reconcile rows.
+ * Pure/testable — no I/O. Returns `{ rows, memberships }` where `rows` are
+ * `{ rsn, joined_date, joinedDateSource }` for reconcileClanMembers() and
+ * `memberships` are the full mirror rows for `wom_group_members`.
+ *
+ * Join-date rule (see the WOM config comment above):
+ *   - `clientSyncJoinedAt` present -> authoritative in-game clan join date
+ *     (`joinedDateSource: "clientSync"`).
+ *   - Absent -> fall back to the membership's `createdAt` (when the player
+ *     was added to the WOM group) with `joinedDateSource: "createdAt"`.
+ *     Reconcile keeps an existing member's stored joined_date in this case
+ *     (the WOM-group-add date is a worse estimate of clan tenure than the
+ *     date already on file); only brand-new members adopt `createdAt`.
  */
-function parseRosterText(rawText) {
-  const lines = String(rawText || "").split(/\r?\n/);
-  const byKey = new Map();
+function mapWomGroupDetailsToRows(groupDetails, groupId = WOM_GROUP_ID) {
+  const membershipsRaw = Array.isArray(groupDetails?.memberships) ? groupDetails.memberships : [];
+  const rowsByKey = new Map();
+  const mirrorByPlayerId = new Map();
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
+  for (const m of membershipsRaw) {
+    const player = m?.player || {};
+    const rsn = String(player.displayName || player.username || "").trim();
+    if (!rsn || !RSN_PATTERN.test(rsn)) continue;
+    const key = rsn.toLowerCase();
+    if (rowsByKey.has(key)) continue; // WOM shouldn't duplicate; first wins
 
-    const delimiter = line.includes(",") ? "," : line.includes("\t") ? "\t" : line.includes(";") ? ";" : ",";
-    const cells = line
-      .split(delimiter)
-      .map((c) => c.trim().replace(/^["']+|["']+$/g, "").trim())
-      .filter((c) => c.length > 0);
+    const syncJoined = parseJoinedDate(m.clientSyncJoinedAt);
+    const created = parseJoinedDate(m.createdAt);
+    const effective = syncJoined || created;
+    if (!effective) continue; // no usable date at all — skip this member
 
-    if (cells.length < 2) continue;
-
-    const rsn = cells[0];
-    if (!rsn || /^(rsn|name|member|username|player)$/i.test(rsn)) continue;
-
-    // Find the column containing the join date (supports 2-column "RSN,Date" or 3+ column "RSN,Rank,Date")
-    let parsedDate = null;
-    for (let i = cells.length - 1; i >= 1; i--) {
-      const candidate = parseJoinedDate(cells[i]);
-      if (candidate) {
-        parsedDate = candidate;
-        break;
-      }
-    }
-    if (!parsedDate) continue;
-
-    const clampedIso = parsedDate.iso < CLAN_CREATION_DATE ? CLAN_CREATION_DATE : parsedDate.iso;
-    byKey.set(rsn.toLowerCase(), {
+    const clampedIso = effective.iso < CLAN_CREATION_DATE ? CLAN_CREATION_DATE : effective.iso;
+    rowsByKey.set(key, {
       rsn,
       joined_date: clampedIso,
+      joinedDateSource: syncJoined ? "clientSync" : "createdAt",
     });
+
+    const playerId = Number(m.playerId ?? player.id);
+    if (Number.isFinite(playerId)) {
+      mirrorByPlayerId.set(playerId, {
+        group_id: Number(groupId),
+        player_id: playerId,
+        rsn,
+        username: player.username ? String(player.username) : null,
+        role: m.role ? String(m.role) : null,
+        client_sync_joined_at: m.clientSyncJoinedAt ? new Date(m.clientSyncJoinedAt).toISOString() : null,
+        wom_created_at: m.createdAt ? new Date(m.createdAt).toISOString() : null,
+        wom_updated_at: m.updatedAt ? new Date(m.updatedAt).toISOString() : null,
+      });
+    }
   }
 
-  return Array.from(byKey.values());
+  return { rows: Array.from(rowsByKey.values()), memberships: Array.from(mirrorByPlayerId.values()) };
 }
 
-async function importRosterRows(supabase, rows = []) {
+/**
+ * Fetches one WOM GroupDetails payload. Uses `config.womGroupFetcher` when
+ * set (tests), otherwise a single GET against the public API with the
+ * headers the WOM docs call for. Throws on any non-200 / malformed /
+ * suspicious response — callers treat a throw as "keep the old roster"
+ * and never mark anyone as left.
+ */
+async function fetchWomGroupDetails(groupId = WOM_GROUP_ID) {
+  if (typeof config.womGroupFetcher === "function") {
+    return config.womGroupFetcher(groupId);
+  }
+
+  const url = `${WOM_API_BASE}/groups/${encodeURIComponent(String(groupId))}`;
+  const headers = {
+    "Content-Type": "application/json",
+    "User-Agent": WOM_USER_AGENT,
+  };
+  if (WOM_API_KEY) headers["x-api-key"] = WOM_API_KEY;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), WOM_FETCH_TIMEOUT_MS);
+  let res;
   try {
-    return await importRosterRowsChecked(supabase, rows);
+    res = await fetch(url, { headers, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!res.ok) {
+    const retryAfter = res.headers?.get?.("Retry-After");
+    const suffix = res.status === 429 && retryAfter ? ` (Retry-After: ${retryAfter}s)` : "";
+    throw new Error(`Wise Old Man API returned ${res.status} for group ${groupId}${suffix}`);
+  }
+
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error(`Wise Old Man API returned invalid JSON for group ${groupId}`);
+  }
+
+  // Strict shape validation: a truncated or wrong-group payload must never
+  // be mistaken for "everyone left the clan".
+  if (!data || typeof data !== "object" || !Array.isArray(data.memberships)) {
+    throw new Error(`Wise Old Man API returned an unexpected payload for group ${groupId}`);
+  }
+  if (data.id !== undefined && Number(data.id) !== Number(groupId)) {
+    throw new Error(`Wise Old Man API returned group ${data.id}, expected ${groupId}`);
+  }
+  if (data.memberCount !== undefined && Number(data.memberCount) !== data.memberships.length) {
+    throw new Error(
+      `Wise Old Man API returned ${data.memberships.length} membership(s) but memberCount ${data.memberCount} for group ${groupId} — refusing to sync a partial list`
+    );
+  }
+  if (data.memberships.length === 0) {
+    throw new Error(`Wise Old Man group ${groupId} returned zero members — refusing to sync an empty list`);
+  }
+  return data;
+}
+
+async function reconcileClanMembers(supabase, rows = [], options = {}) {
+  try {
+    return await reconcileClanMembersChecked(supabase, rows, options);
   } catch (error) {
-    console.error("[RankSync] Roster import stopped:", error.message);
-    return { ok: false, error: `Roster import stopped: ${error.message}. No further departures were processed. Some earlier updates may have succeeded; resolve the error and retry.`, totalUploaded: 0, added: [], reactivated: [], renamed: [], markedLeft: [] };
+    console.error("[RankSync] Roster reconcile stopped:", error.message);
+    return { ok: false, error: `Roster reconcile stopped: ${error.message}. No further departures were processed. Some earlier updates may have succeeded; resolve the error and retry.`, totalSynced: 0, added: [], reactivated: [], renamed: [], markedLeft: [] };
   }
 }
 
-async function importRosterRowsChecked(supabase, rows = []) {
+async function reconcileClanMembersChecked(supabase, rows = [], options = {}) {
   const checked = async (query) => {
     const result = await query;
     if (result.error) throw new Error(result.error.message || String(result.error));
     return result;
   };
   if (!supabase || !rows || rows.length === 0) {
-    return { ok: false, totalUploaded: 0, added: [], reactivated: [], renamed: [], markedLeft: [] };
+    return { ok: false, totalSynced: 0, added: [], reactivated: [], renamed: [], markedLeft: [] };
   }
 
   const uploadedByKey = new Map();
@@ -6136,22 +6267,27 @@ async function importRosterRowsChecked(supabase, rows = []) {
     uploadedByKey.set(rsn.toLowerCase(), {
       rsn,
       joined_date: clampedIso,
+      // "clientSync" (or absent, for plain {rsn, joined_date} rows) means the
+      // date is authoritative and overwrites. "createdAt" means the date is
+      // only the WOM-group-add fallback — reconcile keeps an existing
+      // member's stored joined_date rather than overwriting it with that.
+      joinedDateSource: row.joinedDateSource === "createdAt" ? "createdAt" : "clientSync",
     });
   }
 
   if (uploadedByKey.size === 0) {
-    return { ok: false, totalUploaded: 0, added: [], reactivated: [], renamed: [], markedLeft: [] };
+    return { ok: false, totalSynced: 0, added: [], reactivated: [], renamed: [], markedLeft: [] };
   }
 
   const { data: existingMembers, error: existingErr } = await supabase
     .from("clan_members")
     .select("*");
   if (existingErr) {
-    console.error("[RankSync] Could not fetch clan_members for roster import:", existingErr.message);
+    console.error("[RankSync] Could not fetch clan_members for roster reconcile:", existingErr.message);
     return {
       ok: false,
       error: existingErr.message,
-      totalUploaded: 0,
+      totalSynced: 0,
       added: [],
       reactivated: [],
       renamed: [],
@@ -6168,7 +6304,7 @@ async function importRosterRowsChecked(supabase, rows = []) {
 
   // Only write `user_id` once the column actually exists on clan_members —
   // writing an unrecognized column makes Postgrest reject the whole
-  // insert/update, which would otherwise silently break EVERY roster upload
+  // insert/update, which would otherwise silently break EVERY roster sync
   // (not just renames) on a database that hasn't run the migration yet.
   // `select("*")` only ever returns real columns, so a row that has the key
   // at all (even set to null) proves the column is there. With zero existing
@@ -6196,8 +6332,8 @@ async function importRosterRowsChecked(supabase, rows = []) {
     /* hm_members may not exist yet (Honour Marks not set up) — degrade to RSN-only matching */
   }
 
-  // Resolve the complete upload before writing. A stale HM registration must
-  // never steal an exact-name row or claim the same member twice.
+  // Resolve the complete WOM roster before writing. A stale HM registration
+  // must never steal an exact-name row or claim the same member twice.
   const planned = new Map();
   const owners = new Set();
   const review = new Set();
@@ -6213,7 +6349,7 @@ async function importRosterRowsChecked(supabase, rows = []) {
     if (exact?.user_id && linkedId && String(exact.user_id) !== linkedId) {
       review.add(exact.rsn); skippedKeys.add(key); continue;
     }
-    if (match && owners.has(match.id)) throw new Error(`Multiple uploaded names resolve to ${match.rsn}; staff review required`);
+    if (match && owners.has(match.id)) throw new Error(`Multiple WOM names resolve to ${match.rsn}; staff review required`);
     if (match) owners.add(match.id);
     planned.set(key, match);
   }
@@ -6227,6 +6363,42 @@ async function importRosterRowsChecked(supabase, rows = []) {
   }
   const deferredNames = [];
 
+  // Safety rail for automatic (Wise Old Man) syncs: refuse a payload that
+  // would mark most of the clan as having left. A real mass exit is rare; an
+  // accidentally re-created/emptied WOM group, a changed display name for
+  // everyone, or a half-fetched payload is far more likely, and every one of
+  // those would otherwise blast the staff channel with departure alerts and
+  // zero out the roster. Nothing is written in that case.
+  const activeExisting = (existingMembers || []).filter((m) => m.active);
+  const pendingDeparture = departuresDeferred ? [] : activeExisting.filter((m) => !owners.has(m.id));
+  const guard = options.massDepartureGuard || null;
+  if (guard && pendingDeparture.length > 0) {
+    const threshold = Math.max(Number(guard.min) || 0, Math.ceil(activeExisting.length * (Number(guard.ratio) || 0)));
+    if (pendingDeparture.length >= threshold) {
+      const names = pendingDeparture.map((m) => m.rsn);
+      const error =
+        `This sync would mark ${pendingDeparture.length} of ${activeExisting.length} active member(s) as having left ` +
+        `(${names.slice(0, 10).join(", ")}${names.length > 10 ? "…" : ""}). That looks like a broken or partial ` +
+        `Wise Old Man member list rather than a real exodus, so the roster was left untouched. ` +
+        `Check the WOM group (and that leaders are still syncing it from the plugin), then try again.`;
+      console.error(`[WomSync] Mass-departure guard tripped — ${error}`);
+      return {
+        ok: false,
+        massDepartureAborted: true,
+        error,
+        totalSynced: 0,
+        added: [],
+        reactivated: [],
+        renamed: [],
+        markedLeft: [],
+        departuresDeferred: false,
+        deferredNames: [],
+        reviewNames: [...review],
+        pendingDepartureNames: names,
+      };
+    }
+  }
+
   const nowIso = new Date().toISOString();
   const added = [];
   const reactivated = [];
@@ -6234,9 +6406,10 @@ async function importRosterRowsChecked(supabase, rows = []) {
   const markedLeft = [];
   const claimedIds = new Set();
 
-  // 1. Insert new members, or update existing members present in the upload —
-  // matched first by linked Discord account (survives an in-game rename),
-  // falling back to a plain RSN match for members with no Honour Marks link.
+  // 1. Insert new members, or update existing members present in the WOM
+  // roster — matched first by linked Discord account (survives an in-game
+  // rename), falling back to a plain RSN match for members with no Honour
+  // Marks link.
   for (const [key, uploaded] of uploadedByKey.entries()) {
     const linkedUserId = hmRsnToUserId.get(key) || null;
     const existing = planned.get(key);
@@ -6269,12 +6442,20 @@ async function importRosterRowsChecked(supabase, rows = []) {
     claimedIds.add(existing.id);
     const existingKey = String(existing.rsn || "").trim().toLowerCase();
     const isRename = existingKey !== key;
+    // A "createdAt" fallback date (member never plugin-synced) must not
+    // overwrite the joined_date already on file — it records when the player
+    // was added to the WOM group, not when they joined the clan. Only an
+    // authoritative clientSync date (or a plain row with no source) wins.
+    const effectiveJoinedDate =
+      uploaded.joinedDateSource === "createdAt" && existing.joined_date
+        ? existing.joined_date
+        : uploaded.joined_date;
     // Backfill the link opportunistically even when nothing else changed, so
     // a FUTURE rename for this same member can be recognized automatically.
     const resolvedUserId = linkedUserId || existing.user_id || null;
     const needsUpdate =
       !existing.active ||
-      existing.joined_date !== uploaded.joined_date ||
+      existing.joined_date !== effectiveJoinedDate ||
       isRename ||
       (supportsUserId && resolvedUserId !== (existing.user_id || null));
 
@@ -6286,7 +6467,7 @@ async function importRosterRowsChecked(supabase, rows = []) {
         .update({
           rsn: uploaded.rsn,
           ...(supportsUserId ? { user_id: resolvedUserId } : {}),
-          joined_date: uploaded.joined_date,
+          joined_date: effectiveJoinedDate,
           active: true,
           left_at: null,
           left_logged: false,
@@ -6297,8 +6478,8 @@ async function importRosterRowsChecked(supabase, rows = []) {
     }
   }
 
-  // 2. Mark previously active members missing from the upload as having left
-  // the clan — skip anyone already claimed above. A renamed member is matched
+  // 2. Mark previously active members missing from the WOM roster as having
+  // left the clan — skip anyone already claimed above. A renamed member is matched
   // (and claimed) under their OLD rsn key, which is no longer present in
   // `uploadedByKey`, so this must check claimedIds rather than key-presence or
   // every rename would also get wrongly marked as having left.
@@ -6320,7 +6501,7 @@ async function importRosterRowsChecked(supabase, rows = []) {
 
   return {
     ok: true,
-    totalUploaded: uploadedByKey.size,
+    totalSynced: uploadedByKey.size,
     added,
     reactivated,
     renamed,
@@ -6331,24 +6512,169 @@ async function importRosterRowsChecked(supabase, rows = []) {
   };
 }
 
-async function processRosterUpload(supabase) {
-  const { data: uploads, error: uploadErr } = await supabase
-    .from("roster_upload")
-    .select("*")
-    .order("id", { ascending: true });
+// ---- WOM mirror + sync state (best-effort: never blocks the rank sync) ----
+let womSyncInFlight = null; // shared Promise while a sync is running
+let lastWomSyncAt = 0; // ms epoch of the last successful WOM fetch
+let lastWomSyncResult = null; // result of the last successful sync (freshness cache)
 
-  if (uploadErr || !uploads || uploads.length === 0) return false;
+async function recordWomSyncState(supabase, patch) {
+  if (!supabase) return;
+  try {
+    await supabase.from("wom_sync_state").upsert(
+      { id: 1, group_id: WOM_GROUP_ID, updated_at: new Date().toISOString(), ...patch },
+      { onConflict: "id" }
+    );
+  } catch {
+    /* wom_sync_state may not exist yet (SQL migration not run) — the mirror
+       and clan_members sync below still proceed; this is only a status row. */
+  }
+}
 
-  const result = await importRosterRows(supabase, uploads);
-  if (!result.ok) throw new Error(result.error || "Roster import failed; rank sync paused");
+/**
+ * Brings `wom_group_members` to exactly the fetched memberships: upserts
+ * every current member (preserving `first_seen_at` by omitting it from the
+ * payload) and deletes mirror rows whose player is gone from WOM. Returns
+ * `{ added, left, hadPrevious }` RSN lists for logging — `hadPrevious` tells
+ * the caller whether this build has ever recorded a mirror, which is what
+ * arms the mass-departure guard (there is no continuity to compare against on
+ * the very first sync after the roster source was switched over). Throws on
+ * DB error so the caller can decide whether to still reconcile clan_members.
+ */
+async function syncWomMirror(supabase, mirrorRows, groupId = WOM_GROUP_ID) {
+  const { data: previous, error: prevErr } = await supabase
+    .from("wom_group_members")
+    .select("player_id, rsn")
+    .eq("group_id", groupId);
+  if (prevErr) throw new Error(prevErr.message || String(prevErr));
 
-  const uploadIds = uploads.map((u) => u.id).filter((id) => id !== undefined);
-  if (uploadIds.length > 0) {
-    await supabase.from("roster_upload").delete().in("id", uploadIds);
+  const prevByPlayerId = new Map((previous || []).map((r) => [Number(r.player_id), r.rsn]));
+  const currentIds = new Set(mirrorRows.map((r) => Number(r.player_id)));
+  const added = mirrorRows.filter((r) => !prevByPlayerId.has(Number(r.player_id))).map((r) => r.rsn);
+  const left = (previous || []).filter((r) => !currentIds.has(Number(r.player_id))).map((r) => r.rsn);
+
+  const nowIso = new Date().toISOString();
+  if (mirrorRows.length > 0) {
+    const payload = mirrorRows.map((r) => ({ ...r, last_seen_at: nowIso }));
+    const { error: upsertErr } = await supabase
+      .from("wom_group_members")
+      .upsert(payload, { onConflict: "group_id,player_id" });
+    if (upsertErr) throw new Error(upsertErr.message || String(upsertErr));
   }
 
-  console.log(`[RankSync] Processed roster_upload (${result.totalUploaded} member(s)).`);
-  return true;
+  const staleIds = (previous || []).filter((r) => !currentIds.has(Number(r.player_id))).map((r) => r.player_id);
+  if (staleIds.length > 0) {
+    const { error: deleteErr } = await supabase
+      .from("wom_group_members")
+      .delete()
+      .eq("group_id", groupId)
+      .in("player_id", staleIds);
+    if (deleteErr) throw new Error(deleteErr.message || String(deleteErr));
+  }
+
+  return { added, left, hadPrevious: (previous || []).length > 0 };
+}
+
+/**
+ * One full Wise Old Man roster sync: fetch the group, mirror it into
+ * `wom_group_members`, then reconcile `clan_members` from the same payload
+ * (which is what marks departures and triggers the usual staff alerts).
+ *
+ * Failure contract (deliberately different from the old CSV path):
+ *   - A failed fetch / invalid payload returns `{ ok: false, error }` and
+ *     touches NOTHING — the previous mirror and clan_members stay exactly as
+ *     they were, so a WOM outage can never mass-mark the clan as departed.
+ *   - Tenure/rank processing always continues afterwards; a WOM hiccup only
+ *     delays roster changes until the next successful sync.
+ *
+ * `force: true` always fetches fresh (manual button). Otherwise a success
+ * within WOM_SYNC_FRESHNESS_MS is reused so a button click + the rank-sync
+ * pass it triggers only hit the WOM API once.
+ */
+async function syncWomRoster(supabase, options = {}) {
+  if (!supabase) return { ok: false, error: "Supabase not configured" };
+  if (womSyncInFlight) return womSyncInFlight;
+
+  const force = options.force === true;
+  if (!force && lastWomSyncResult && Date.now() - lastWomSyncAt < WOM_SYNC_FRESHNESS_MS) {
+    return lastWomSyncResult;
+  }
+
+  womSyncInFlight = (async () => {
+    await recordWomSyncState(supabase, { last_attempt_at: new Date().toISOString(), last_error: null });
+
+    let groupDetails;
+    try {
+      groupDetails = await fetchWomGroupDetails(WOM_GROUP_ID);
+    } catch (err) {
+      console.error(`[WomSync] Fetch failed for group ${WOM_GROUP_ID}: ${err.message} — keeping the previous roster.`);
+      await recordWomSyncState(supabase, { last_error: String(err.message || err).slice(0, 1000) });
+      return { ok: false, error: err.message };
+    }
+
+    const { rows, memberships } = mapWomGroupDetailsToRows(groupDetails, WOM_GROUP_ID);
+    if (rows.length === 0) {
+      const errMsg = `Wise Old Man group ${WOM_GROUP_ID} returned no usable members — keeping the previous roster.`;
+      console.error(`[WomSync] ${errMsg}`);
+      await recordWomSyncState(supabase, { last_error: errMsg });
+      return { ok: false, error: errMsg };
+    }
+
+    let mirrorDiff = { added: [], left: [], hadPrevious: false };
+    try {
+      mirrorDiff = await syncWomMirror(supabase, memberships, WOM_GROUP_ID);
+    } catch (err) {
+      // The mirror is an audit copy; clan_members is the functional roster.
+      // A mirror write failure (e.g. migration not run yet) must not block
+      // joins/departures from reconciling — log loudly and continue.
+      console.error(
+        `[WomSync] Could not update wom_group_members mirror: ${err.message}. ` +
+          `Run the Wise Old Man section of supabase_schema.sql in Supabase. Continuing with clan_members reconcile.`
+      );
+    }
+
+    // The guard needs a previous mirror to compare against: the first sync
+    // after the switch-over establishes the baseline (a long-stale manual list
+    // legitimately shows a batch of departures), every later sync is guarded.
+    const useMassDepartureGuard = !WOM_ALLOW_MASS_DEPARTURES && mirrorDiff.hadPrevious;
+    const result = await reconcileClanMembers(supabase, rows, {
+      massDepartureGuard: useMassDepartureGuard
+        ? { min: WOM_MASS_DEPARTURE_MIN, ratio: WOM_MASS_DEPARTURE_RATIO }
+        : null,
+    });
+    if (!result.ok) {
+      // The guard already logged its own (much more specific) explanation.
+      if (!result.massDepartureAborted) {
+        console.error(`[WomSync] clan_members reconcile failed: ${result.error || "unknown error"}`);
+      }
+      await recordWomSyncState(supabase, {
+        last_error: String(result.error || "reconcile failed").slice(0, 1000),
+        last_member_count: rows.length,
+      });
+      return { ...result, mirrorAdded: mirrorDiff.added, mirrorLeft: mirrorDiff.left };
+    }
+
+    lastWomSyncAt = Date.now();
+    lastWomSyncResult = { ...result, mirrorAdded: mirrorDiff.added, mirrorLeft: mirrorDiff.left };
+    await recordWomSyncState(supabase, {
+      last_success_at: new Date().toISOString(),
+      last_member_count: rows.length,
+      last_added_count: result.added.length,
+      last_left_count: result.markedLeft.length,
+      last_error: null,
+    });
+    console.log(
+      `[WomSync] Synced group ${WOM_GROUP_ID}: ${rows.length} member(s), ` +
+        `${result.added.length} added, ${result.markedLeft.length} marked left, ` +
+        `${result.renamed.length} renamed${result.departuresDeferred ? " (departures deferred for review)" : ""}.`
+    );
+    return lastWomSyncResult;
+  })();
+
+  try {
+    return await womSyncInFlight;
+  } finally {
+    womSyncInFlight = null;
+  }
 }
 
 // Clear Discord first, then the pointer. Permission/network failures retain
@@ -6440,7 +6766,7 @@ async function claimPendingRow(supabase, id) {
 }
 
 async function deferPendingRow(supabase, row) {
-  // The RSN isn't on the roster yet (roster upload lag, or a typo). Push the
+  // The RSN isn't on the roster yet (WOM sync lag, or a typo). Push the
   // row to the back of the queue rather than letting it clog the batch head.
   try {
     await supabase
@@ -6562,13 +6888,13 @@ async function consumePendingRankXp(supabase, members = []) {
   return summary;
 }
 
-// If a caller (e.g. a roster upload handler) calls syncClanRanks() while
-// another pass is already running, we don't want to silently drop their
-// request — that's exactly how a just-uploaded roster's Discord-nickname
-// matching (the Rank List's `*` marker) could end up stale until the next
-// 30-minute heartbeat. Instead, queue one more pass to run immediately after
-// the current one finishes, and resolve every caller once that queued pass
-// (which is guaranteed to see their data) completes.
+// If a caller (e.g. the manual Wise Old Man sync button) calls
+// syncClanRanks() while another pass is already running, we don't want to
+// silently drop their request — that's exactly how a freshly-synced roster's
+// Discord-nickname matching (the Rank List's `*` marker) could end up stale
+// until the next 30-minute heartbeat. Instead, queue one more pass to run
+// immediately after the current one finishes, and resolve every caller once
+// that queued pass (which is guaranteed to see their data) completes.
 let rankSyncQueuedRerun = false;
 let rankSyncQueuedWaiters = [];
 
@@ -6603,7 +6929,11 @@ async function syncClanRanks(asOfDate = new Date()) {
 }
 
 async function runOneRankSyncPass(supabase, asOfDate) {
-  await processRosterUpload(supabase);
+  // Refresh the roster from Wise Old Man first, so joins/departures are
+  // reflected in this same pass (departures get their usual staff alerts).
+  // Never throws: a WOM outage keeps the previous roster and tenure/rank
+  // processing continues below regardless.
+  await syncWomRoster(supabase);
 
   const { data: members, error } = await supabase
     .from("clan_members")
@@ -6625,9 +6955,8 @@ async function runOneRankSyncPass(supabase, asOfDate) {
     // whole pass. Before this try/catch, an exception thrown partway through
     // this loop aborted every member still left in the (XP-sorted) list, so
     // they'd keep missing their automatic tenure recompute pass after pass
-    // until something unrelated — like the next manual roster upload —
-    // happened to clear the jam. That is exactly how tenure XP looked "stuck
-    // until a manual upload" and how a pile of overdue rank-ups ended up
+    // until something unrelated happened to clear the jam. That is exactly
+    // how tenure XP looked "stuck" and how a pile of overdue rank-ups ended up
     // posting all at once the moment it finally unstuck.
     try {
       await processOneMemberRankSync(supabase, member, asOfDate);
@@ -6772,21 +7101,15 @@ function startRankingSyncLoop() {
     return;
   }
 
-  // Subscribe to Realtime changes on clan_members and roster_upload
+  // Subscribe to Realtime changes on clan_members. (The roster itself is
+  // refreshed by polling Wise Old Man inside each sync pass — there is no
+  // longer a roster_upload table to watch.)
   try {
     realtimeChannel = supabase
       .channel("heimdall-clan-ranks")
       .on("postgres_changes", { event: "*", schema: "public", table: "clan_members" }, () => {
         if (rankSyncInFlight || Date.now() - lastRankSyncFinishedAt < 5000) return;
         syncClanRanks().catch((e) => console.error("[RankSync] Realtime sync error:", e.message));
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "roster_upload" }, () => {
-        // No in-flight guard here on purpose: a roster upload must never be
-        // silently dropped just because another sync happens to already be
-        // running. syncClanRanks() itself now coalesces concurrent calls —
-        // it queues one more guaranteed-fresh pass rather than no-op'ing —
-        // so it's always safe (and correct) to call it unconditionally here.
-        syncClanRanks().catch((e) => console.error("[RankSync] Roster upload sync error:", e.message));
       })
       // The HM bot appends quest XP here. Reacting to inserts means the member
       // list reflects a quest completion in seconds instead of waiting up to
@@ -6800,7 +7123,7 @@ function startRankingSyncLoop() {
         // logs SUBSCRIBED, tenure/XP updates are relying on the heartbeat
         // loop below alone, which is still fine, but worth knowing about.
         if (status === "SUBSCRIBED") {
-          console.log("[RankSync] Realtime subscription active (clan_members / roster_upload / pending_rank_xp).");
+          console.log("[RankSync] Realtime subscription active (clan_members / pending_rank_xp).");
         } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
           console.warn(`[RankSync] Realtime subscription status: ${status}${err ? ` (${err.message})` : ""}. Falling back to the ${config.rankSyncIntervalMs / 60000}-minute heartbeat sync.`);
         }
@@ -7870,231 +8193,138 @@ async function onRankListPageButton(interaction, direction) {
   await interaction.editReply(payload).catch((e) => console.warn("[RankList] Could not update page view:", e.message));
 }
 
-// ---- Roster Upload via Discord Button / File Drop / Modal / Slash Command ----
-const pendingRosterUploads = new Map(); // userId -> { expiresAt, channelId, guildId }
-const ROSTER_UPLOAD_WINDOW_MS = 2 * 60 * 1000;
-
-function canUploadRoster(member) {
-  return hasAnyRole(member, ROSTER_UPLOAD_ROLE_IDS);
+// ---- Wise Old Man Sync via Rank List Button ----
+// The roster is refreshed automatically on every rank sync (see
+// syncWomRoster). This button lets a Leader force an immediate sync right
+// after syncing the WOM group with the RuneLite plugin, instead of waiting
+// for the next 30-minute heartbeat.
+function canSyncWomRoster(member) {
+  return hasAnyRole(member, STAFF_MANAGE_ROLE_IDS);
 }
 
-function rosterUploadDeniedEmbed() {
+function womSyncDeniedEmbed() {
   return new EmbedBuilder()
     .setColor(COLOR.bad)
     .setTitle("This button isn't available to you")
     .setDescription(
-      "Uploading the clan roster is restricted to **Leaders**, **Co-Owners**, and the **Owner**.\n\n" +
-      "If you think that's a mistake, please reach out to an Owner."
+      "Forcing a Wise Old Man roster sync is restricted to **Leaders**, **Co-Owners**, and the **Owner**.\n\n" +
+        "If you think that's a mistake, please reach out to an Owner."
     );
 }
 
-// Only a complete success is transient; review/error details stay readable.
-function scheduleRosterSuccessCleanup(result, removeMessage) {
-  if (!result?.ok || result.departuresDeferred) return null;
-  const timer = setTimeout(() => {
-    Promise.resolve().then(removeMessage).catch((error) =>
-      console.warn("[RosterUpload] Could not delete success confirmation:", error.message)
-    );
-  }, 15000);
-  timer.unref?.();
-  return timer;
-}
-
-function buildRosterUploadResultEmbed(result) {
-  if (!result.ok) {
+function buildWomSyncResultEmbed(result) {
+  const womUrl = `https://wiseoldman.net/groups/${WOM_GROUP_ID}`;
+  if (!result?.ok) {
+    const extra = result?.massDepartureAborted
+      ? `\n\nIf this really is a mass exit, set \`WOM_ALLOW_MASS_DEPARTURES=true\` for one sync (or remove the ` +
+        `members from the WOM group and let the next scheduled sync run with that flag on), then set it back.`
+      : "";
     return new EmbedBuilder()
       .setColor(COLOR.bad)
-      .setTitle("Roster Upload Failed")
+      .setTitle(result?.massDepartureAborted ? "Wise Old Man Sync Blocked" : "Wise Old Man Sync Failed")
       .setDescription(
-        result.error ||
-          "No valid `RSN,JoinedDate` rows were found. Make sure each line looks like `AztecSoul,Minion,17-Oct-2026` or `AztecSoul,2026-10-17`."
+        `${result?.error || "Unknown error."}\n\n` +
+          `The previous roster was kept — nobody was marked as having left. ` +
+          `Check the [Wise Old Man group](${womUrl}) and try again in a few minutes.${extra}`
       );
   }
 
-  const addedPreview =
-    result.added.length > 0
-      ? `${result.added.length} (${result.added.slice(0, 10).join(", ")}${result.added.length > 10 ? "…" : ""})`
-      : "0";
-  const leftPreview =
-    result.markedLeft.length > 0
-      ? `${result.markedLeft.length} (${result.markedLeft.slice(0, 10).join(", ")}${result.markedLeft.length > 10 ? "…" : ""})`
-      : "0";
-  const renamedList = Array.isArray(result.renamed) ? result.renamed : [];
-
+  const preview = (names) => (names || []).slice(0, 10).join(", ").slice(0, 1000) || "None";
   const embed = new EmbedBuilder()
     .setColor(COLOR.ok)
-    .setTitle(result.departuresDeferred ? "Roster Partially Applied — Review Needed" : "Clan Roster Uploaded & Synced")
+    .setTitle(result.departuresDeferred ? "Wise Old Man Sync — Review Needed" : "Wise Old Man Roster Synced")
     .setDescription(
       result.departuresDeferred
         ? "Exact-name matches were updated. Ambiguous or unmatched names were deferred, and no missing members were marked left. No XP records were merged."
-        : "Your clan member list has been imported to Supabase. Rank sync and the Growth Chart & Rank List refresh have been requested."
+        : `Synced from [Wise Old Man group ${WOM_GROUP_ID}](${womUrl}). The Rank List and Growth Chart have been refreshed.`
     )
     .addFields(
-      { name: "Active Members in Upload", value: `\`${result.totalUploaded}\``, inline: true },
-      { name: "New Members Added", value: addedPreview, inline: true },
-      { name: "Members Marked Left", value: leftPreview, inline: true }
+      { name: "Members on WOM", value: `\`${result.totalSynced}\``, inline: true },
+      { name: "New Members Added", value: `${result.added.length} (${preview(result.added)})`, inline: true },
+      { name: "Members Marked Left", value: `${result.markedLeft.length} (${preview(result.markedLeft)})`, inline: true }
     );
 
   if (result.departuresDeferred) {
-    const preview = (names) => (names || []).slice(0, 20).join(", ").slice(0, 1000) || "None";
     embed.addFields(
       { name: "Reactivated", value: preview(result.reactivated) },
-      { name: "Uploaded names deferred", value: preview(result.deferredNames) },
+      { name: "WOM names deferred", value: preview(result.deferredNames) },
       { name: "Existing records needing review", value: preview(result.reviewNames) }
     );
   }
-  if (renamedList.length > 0) {
+  if (Array.isArray(result.renamed) && result.renamed.length > 0) {
     // In-game name changes recognized via the member's linked Honour Marks
     // `/register` account — their existing tenure/XP row was updated in place,
     // not treated as one member leaving and a different one joining.
-    const renamedPreview = `${renamedList.length} (${renamedList.slice(0, 10).join(", ")}${renamedList.length > 10 ? "…" : ""})`;
-    embed.addFields({ name: "Renamed (same member, tenure kept)", value: renamedPreview, inline: false });
+    embed.addFields({
+      name: "Renamed (same member, tenure kept)",
+      value: `${result.renamed.length} (${preview(result.renamed)})`,
+      inline: false,
+    });
   }
 
   return embed;
 }
 
-async function onRosterUploadButton(interaction) {
-  if (!canUploadRoster(interaction.member)) {
-    return interaction.reply({ embeds: [rosterUploadDeniedEmbed()], flags: MessageFlags.Ephemeral });
+async function onWomSyncButton(interaction) {
+  if (!canSyncWomRoster(interaction.member)) {
+    return interaction.reply({ embeds: [womSyncDeniedEmbed()], flags: MessageFlags.Ephemeral });
   }
 
-  pendingRosterUploads.set(interaction.user.id, {
-    expiresAt: Date.now() + ROSTER_UPLOAD_WINDOW_MS,
-    channelId: interaction.channelId,
-    guildId: interaction.guildId,
-  });
+  const supabase = getSupabase();
+  if (!supabase) {
+    return interaction.reply({
+      embeds: [
+        new EmbedBuilder()
+          .setColor(COLOR.bad)
+          .setTitle("Supabase Not Configured")
+          .setDescription("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not set."),
+      ],
+      flags: MessageFlags.Ephemeral,
+    });
+  }
 
-  const botMention = client.user ? `<@${client.user.id}>` : "@Heimdall";
-  const embed = new EmbedBuilder()
-    .setColor(COLOR.main)
-    .setTitle("Upload Clan Roster to Database")
-    .setDescription(
-      "Upload mode is active for the next **2 minutes**. Choose whichever method is easiest:\n\n" +
-      `**Option 1 — Upload a \`.csv\` or \`.txt\` File (No Size Limit):**\n` +
-      "Upload the complete current clan roster: new names are added, and missing members become inactive with XP history preserved for departure review. Linked name changes retain their existing record. Actual account conflicts require identity review; the bot never merges XP by guessing. Fully successful confirmations disappear after 15 seconds; review and failure messages stay visible.\n\n" +
-      `• Drop your exported \`.csv\` or \`.txt\` file in this channel (or in a **DM to ${botMention}**, or use \`/upload-roster\`). No need to @-mention me.\n` +
-      `• I will automatically import the file into Supabase, update the chart & rank list, and **delete your upload message immediately**.\n\n` +
-      `**Option 2 — Paste Roster Text:**\n` +
-      `• Click **Paste Roster Text** below to paste lines like \`AztecSoul,Minion,17-Oct-2026\` directly.`
-    );
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  // Force a fresh WOM fetch for the result below; the rank-sync pass that
+  // follows reuses it via the freshness cache instead of fetching twice.
+  const result = await syncWomRoster(supabase, { force: true });
+  if (result.ok) await syncClanRanks();
+  return interaction.editReply({ embeds: [buildWomSyncResultEmbed(result)] });
+}
 
-  const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(ID.ROSTER_PASTE_BTN)
-      .setLabel("Paste Roster Text")
-      .setStyle(ButtonStyle.Primary)
-  );
+// The pre-WOM /upload-roster slash command can outlive this deploy (Discord
+// keeps registered commands until they're deleted). Remove it on startup.
+async function removeLegacyUploadRosterCommand() {
+  if (!client.application) return;
+  for (const guild of client.guilds.cache.values()) {
+    const commands = await guild.commands.fetch().catch((e) => {
+      console.warn(`[WomSync] Could not list commands in guild ${guild.id}:`, e.message);
+      return null;
+    });
+    const legacy = commands?.find((command) => command.name === "upload-roster");
+    if (!legacy) continue;
+    await legacy
+      .delete()
+      .then(() => console.log(`[WomSync] Removed the retired /upload-roster command in guild ${guild.id}.`))
+      .catch((e) => console.warn(`[WomSync] Could not delete /upload-roster in guild ${guild.id}:`, e.message));
+  }
+}
 
+// Stale Rank List messages posted before the WOM migration still carry the
+// retired "Upload Roster" button. Point those clicks at the new flow.
+async function onLegacyRosterUploadButton(interaction) {
   return interaction.reply({
-    embeds: [embed],
-    components: [row],
+    embeds: [
+      new EmbedBuilder()
+        .setColor(COLOR.main)
+        .setTitle("Roster uploads have been retired")
+        .setDescription(
+          "The clan roster now syncs automatically from [Wise Old Man](https://wiseoldman.net/groups/27433) " +
+            "— leaders just keep the group current with the RuneLite plugin.\n\n" +
+            "Use **Sync from Wise Old Man** on the current Rank List message to force a sync right now."
+        ),
+    ],
     flags: MessageFlags.Ephemeral,
   });
-}
-
-async function onRosterPasteButton(interaction) {
-  if (!canUploadRoster(interaction.member)) {
-    return interaction.reply({ embeds: [rosterUploadDeniedEmbed()], flags: MessageFlags.Ephemeral });
-  }
-
-  const modal = new ModalBuilder()
-    .setCustomId(ID.ROSTER_MODAL)
-    .setTitle("Upload Clan Roster");
-
-  const input = new TextInputBuilder()
-    .setCustomId(ID.ROSTER_INPUT)
-    .setLabel("Paste clan list (RSN,Rank,Date or RSN,Date)")
-    .setStyle(TextInputStyle.Paragraph)
-    .setRequired(true)
-    .setPlaceholder("AztecSoul,Minion,17-Oct-2026\nEm Bri,Master,11-Oct-2026\nTorlokt,Owner,4-Mar-2024");
-
-  modal.addComponents(new ActionRowBuilder().addComponents(input));
-  return interaction.showModal(modal);
-}
-
-async function onRosterModalSubmit(interaction) {
-  if (!canUploadRoster(interaction.member)) {
-    return interaction.reply({ embeds: [rosterUploadDeniedEmbed()], flags: MessageFlags.Ephemeral });
-  }
-
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-  const rawText = interaction.fields.getTextInputValue(ID.ROSTER_INPUT);
-  const rows = parseRosterText(rawText);
-  if (rows.length === 0) {
-    return interaction.editReply({
-      embeds: [buildRosterUploadResultEmbed({ ok: false })],
-    });
-  }
-
-  const supabase = getSupabase();
-  if (!supabase) {
-    return interaction.editReply({
-      embeds: [
-        new EmbedBuilder()
-          .setColor(COLOR.bad)
-          .setTitle("Supabase Not Configured")
-          .setDescription("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not set."),
-      ],
-    });
-  }
-
-  const result = await importRosterRows(supabase, rows);
-  pendingRosterUploads.delete(interaction.user.id);
-  if (result.ok) await syncClanRanks();
-  const reply = await interaction.editReply({ embeds: [buildRosterUploadResultEmbed(result)] });
-  scheduleRosterSuccessCleanup(result, () => interaction.deleteReply());
-  return reply;
-}
-
-async function onUploadRosterSlashCommand(interaction) {
-  if (!canUploadRoster(interaction.member)) {
-    return interaction.reply({ embeds: [rosterUploadDeniedEmbed()], flags: MessageFlags.Ephemeral });
-  }
-
-  const attachment = interaction.options.getAttachment("file", true);
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
-  let rawText = "";
-  try {
-    const res = await fetch(attachment.url);
-    rawText = await res.text();
-  } catch (err) {
-    return interaction.editReply({
-      embeds: [
-        new EmbedBuilder()
-          .setColor(COLOR.bad)
-          .setTitle("Could Not Read File")
-          .setDescription(`Failed to download attachment: ${err.message}`),
-      ],
-    });
-  }
-
-  const rows = parseRosterText(rawText);
-  if (rows.length === 0) {
-    return interaction.editReply({
-      embeds: [buildRosterUploadResultEmbed({ ok: false })],
-    });
-  }
-
-  const supabase = getSupabase();
-  if (!supabase) {
-    return interaction.editReply({
-      embeds: [
-        new EmbedBuilder()
-          .setColor(COLOR.bad)
-          .setTitle("Supabase Not Configured")
-          .setDescription("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not set."),
-      ],
-    });
-  }
-
-  const result = await importRosterRows(supabase, rows);
-  pendingRosterUploads.delete(interaction.user.id);
-  if (result.ok) await syncClanRanks();
-  const reply = await interaction.editReply({ embeds: [buildRosterUploadResultEmbed(result)] });
-  scheduleRosterSuccessCleanup(result, () => interaction.deleteReply());
-  return reply;
 }
 
 // ================= RECRUITMENT DRIVE EVENT =================
@@ -8119,10 +8349,10 @@ let recruitmentLeaderboardMessageId = null;
 let recruitmentDriveTimer = null;
 let lastRecruitmentPhase = null;
 
-// Same role gate as roster uploads — Owner, Co-Owner & Leaders only. Used to
-// restrict the staff-only /remove-recruiter command.
+// Same role gate as other staff tooling — Owner, Co-Owner & Leaders only. Used
+// to restrict the staff-only /remove-recruiter command.
 function canManageRecruitmentDrive(member) {
-  return hasAnyRole(member, ROSTER_UPLOAD_ROLE_IDS);
+  return hasAnyRole(member, STAFF_MANAGE_ROLE_IDS);
 }
 
 function recruitmentManageDeniedEmbed() {
@@ -9386,105 +9616,8 @@ async function handleMessageCreate(message) {
     return; // this channel is fully bot-managed — nothing else should act on it
   }
 
-  if (!message.attachments || message.attachments.size === 0) return;
-
-  const session = pendingRosterUploads.get(message.author.id);
-  const hasActiveSession = session && session.expiresAt > Date.now();
-  const isRankListChannel = message.channelId === RANK_LIST_CHANNEL_ID;
-  const isDm = !message.guildId;
-
-  if (!hasActiveSession && !isRankListChannel && !isDm) return;
-
-  // Verify the uploader has Owner / Co-Owner / Leader role
-  let allowed = false;
-  if (message.member) {
-    allowed = canUploadRoster(message.member);
-  } else if (session?.guildId) {
-    const guild = await client.guilds.fetch(session.guildId).catch(() => null);
-    const member = guild ? await guild.members.fetch(message.author.id).catch(() => null) : null;
-    allowed = canUploadRoster(member);
-  } else {
-    for (const guild of client.guilds.cache.values()) {
-      const member = await guild.members.fetch(message.author.id).catch(() => null);
-      if (canUploadRoster(member)) {
-        allowed = true;
-        break;
-      }
-    }
-  }
-
-  if (!allowed) return;
-
-  const attachment = message.attachments.first();
-  if (!attachment?.url) return;
-
-  let rawText = "";
-  try {
-    const res = await fetch(attachment.url);
-    rawText = await res.text();
-  } catch (err) {
-    console.error("[RosterUpload] Could not download file attachment:", err.message);
-    return;
-  }
-
-  // Delete the uploaded file message from the guild channel so the channel stays clean.
-  // Logged on failure (instead of silently swallowed) so a stuck message is
-  // diagnosable from the logs rather than just mysteriously reappearing.
-  if (message.guildId && message.deletable !== false) {
-    await message.delete().catch((e) =>
-      console.warn(`[RosterUpload] Could not delete the uploaded roster message (channel ${message.channelId}, message ${message.id}):`, e.message)
-    );
-  }
-
-  const rows = parseRosterText(rawText);
-  const supabase = getSupabase();
-  if (!supabase || rows.length === 0) {
-    const errEmbed = buildRosterUploadResultEmbed({ ok: false });
-    if (isDm) {
-      await message.reply({ embeds: [errEmbed] }).catch(() => {});
-    } else if (message.channel?.isTextBased()) {
-      const temp = await message.channel.send({ content: `<@${message.author.id}>`, embeds: [errEmbed] }).catch(() => null);
-      // Keep roster results visible until staff remove them.
-    }
-    return;
-  }
-
-  pendingRosterUploads.delete(message.author.id);
-  const result = await importRosterRows(supabase, rows);
-  if (result.ok) await syncClanRanks();
-
-  const summaryEmbed = buildRosterUploadResultEmbed(result);
-  if (isDm) {
-    const reply = await message.reply({ embeds: [summaryEmbed] }).catch(() => null);
-    if (reply) scheduleRosterSuccessCleanup(result, () => reply.delete());
-  } else if (message.channel?.isTextBased()) {
-    const temp = await message.channel
-      .send({ content: `<@${message.author.id}>`, embeds: [summaryEmbed] })
-      .catch(() => null);
-    if (temp) scheduleRosterSuccessCleanup(result, () => temp.delete());
-  }
-}
-
-async function registerUploadRosterCommand() {
-  if (!client.application) return;
-  const commandDef = {
-    name: "upload-roster",
-    description: "Upload a .csv or .txt clan member list to Supabase (Owner, Co-Owners & Leaders only)",
-    options: [
-      {
-        name: "file",
-        description: "Your exported .csv or .txt clan member list (RSN,Rank,JoinedDate or RSN,JoinedDate)",
-        type: ApplicationCommandOptionType.Attachment,
-        required: true,
-      },
-    ],
-  };
-
-  for (const guild of client.guilds.cache.values()) {
-    await guild.commands.create(commandDef).catch((e) => {
-      console.warn(`[RosterUpload] Could not register /upload-roster in guild ${guild.id}:`, e.message);
-    });
-  }
+  // Attachment-based roster uploads were retired — the roster now syncs
+  // automatically from Wise Old Man.
 }
 
 // ================= BOT POLLS =================
@@ -9933,10 +10066,6 @@ async function onMemberLeftConfirm2(interaction, encodedRsn) {
 async function handleInteraction(interaction) {
   if (!interaction.inGuild()) return;
 
-  if (interaction.isChatInputCommand?.() && interaction.commandName === "upload-roster") {
-    return onUploadRosterSlashCommand(interaction);
-  }
-
   if (interaction.isChatInputCommand?.() && interaction.commandName === "remove-recruiter") {
     return onRemoveRecruiterSlashCommand(interaction);
   }
@@ -9962,8 +10091,9 @@ async function handleInteraction(interaction) {
       case ID.ORIENT_STAFF:
         return onOrientationAccept(interaction);
       case ID.RANK_LIST_REFRESH:    return onRankListRefresh(interaction);
-      case ID.ROSTER_UPLOAD_BTN:    return onRosterUploadButton(interaction);
-      case ID.ROSTER_PASTE_BTN:     return onRosterPasteButton(interaction);
+      // Legacy — stale Rank List messages still carry the retired upload button.
+      case ID.ROSTER_UPLOAD_BTN:    return onLegacyRosterUploadButton(interaction);
+      case ID.WOM_SYNC_BTN:         return onWomSyncButton(interaction);
       case ID.GROWTH_RANGE_30D:     return onGrowthRangeButton(interaction, "30d");
       case ID.GROWTH_RANGE_6M:      return onGrowthRangeButton(interaction, "6m");
       case ID.GROWTH_RANGE_ALL:     return onGrowthRangeButton(interaction, "all");
@@ -10019,7 +10149,6 @@ async function handleInteraction(interaction) {
   if (interaction.isModalSubmit()) {
     const [modalBase, modalPayload] = interaction.customId.split(":");
     if (interaction.customId === ID.MODAL) return onModalSubmit(interaction);
-    if (interaction.customId === ID.ROSTER_MODAL) return onRosterModalSubmit(interaction);
     if (interaction.customId === ID.TICKET_DENY_MODAL) return onTicketDenyModalSubmit(interaction);
     if (interaction.customId === ID.RECRUITMENT_INFO_MODAL) return onRecruitmentInfoModalSubmit(interaction);
     if (modalBase === ID.TICKET_COMPLIMENT_MODAL_GENERAL) return onTicketComplimentModalGeneral(interaction);
@@ -11060,10 +11189,12 @@ client.once(Events.ClientReady, async () => {
   console.log(`[Heimdall] Logged in as ${client.user.tag}`);
   for (const guild of client.guilds.cache.values()) await cleanupExcludedChannelOverwrites(guild);
   require("./staff-directory").startStaffDirectory(client, { getSupabase });
+  // Manual roster uploads were retired in favor of the Wise Old Man sync —
+  // remove the leftover /upload-roster command so nobody keeps trying it.
   try {
-    await registerUploadRosterCommand();
+    await removeLegacyUploadRosterCommand();
   } catch (err) {
-    console.error("[RosterUpload] registerUploadRosterCommand failed:", err.message);
+    console.error("[WomSync] Could not remove the legacy /upload-roster command:", err.message);
   }
   try {
     await registerRemoveRecruiterCommand();
@@ -11212,7 +11343,6 @@ module.exports = {
   decodeName,
   moveClanXpOnRename,
   clearObsoleteStaffAlert,
-  scheduleRosterSuccessCleanup,
   handleMemberAdd,
   handleMemberUpdate,
   handleMemberRemove,
@@ -11317,10 +11447,17 @@ module.exports = {
   syncClanRanks,
   isRankSyncDue,
   startRankingSyncLoop,
-  parseRosterText,
-  importRosterRows,
-  processRosterUpload,
-  canUploadRoster,
+  WOM_GROUP_ID,
+  WOM_API_BASE,
+  mapWomGroupDetailsToRows,
+  fetchWomGroupDetails,
+  reconcileClanMembers,
+  syncWomMirror,
+  syncWomRoster,
+  buildWomSyncResultEmbed,
+  onWomSyncButton,
+  onLegacyRosterUploadButton,
+  canSyncWomRoster,
   handleMessageCreate,
   ID,
   UNVERIFIED_ROLE_ID,
@@ -11331,7 +11468,7 @@ module.exports = {
   OWNER_ROLE_ID,
   CO_OWNER_ROLE_ID,
   LEADER_ROLE_ID,
-  ROSTER_UPLOAD_ROLE_IDS,
+  STAFF_MANAGE_ROLE_IDS,
   STAFF_ROLE_ID,
   JR_STAFF_ROLE_ID,
   VERIFIED_LEADER_ROLE_ID,

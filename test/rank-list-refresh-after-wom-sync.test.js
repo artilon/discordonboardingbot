@@ -1,15 +1,17 @@
 // Regression coverage for: "i just uploaded a new updated list of members
 // and the * next to non discord members are gone. i need this to be
-// replaced every single time a new list of members is uploaded."
+// replaced every single time a new list of members is uploaded." (Roster
+// updates now come from the Wise Old Man sync instead of a file upload, but
+// the Rank List refresh requirement is identical.)
 //
 // Three independent things are covered here, each a real way the Rank
 // List's "no matching Discord nickname" asterisk could silently vanish or
 // go stale:
 //
 //   1. syncClanRanks() used to silently no-op if called while another pass
-//      was already in flight (e.g. a roster-upload handler calling it right
-//      after a heartbeat/realtime-triggered pass had just started) — the
-//      caller's freshly-uploaded data would then sit stale until the next
+//      was already in flight (e.g. the Wise Old Man sync button calling it
+//      right after a heartbeat/realtime-triggered pass had just started) —
+//      the caller's freshly-synced data would then sit stale until the next
 //      scheduled sync. It must now coalesce: queue one more full pass and
 //      only resolve once that pass (which is guaranteed to see the latest
 //      data) has actually completed.
@@ -19,7 +21,7 @@
 //      list the moment anyone clicked one of them.
 //   3. getDiscordDisplayNameSet() falls back to the guild's already-cached
 //      member list instead of giving up entirely when a live fetch fails
-//      (e.g. a slow moment right after a bulk roster import), so a
+//      (e.g. a slow moment right after a bulk roster sync), so a
 //      transient hiccup doesn't blank every marker either.
 const assert = require("assert");
 const path = require("path");
@@ -216,5 +218,5 @@ function makeFakeSupabase(tables) {
     );
   }
 
-  console.log(`\n[rank-list-refresh-after-roster-upload] ${passed} checks passed.`);
+  console.log(`\n[rank-list-refresh-after-wom-sync] ${passed} checks passed.`);
 })();
