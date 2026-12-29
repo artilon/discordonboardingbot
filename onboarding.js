@@ -135,6 +135,20 @@ const WOM_SYNC_FRESHNESS_MS = 90 * 1000;
 const WOM_MASS_DEPARTURE_MIN = 10;
 const WOM_MASS_DEPARTURE_RATIO = 0.5;
 const WOM_ALLOW_MASS_DEPARTURES = /^(1|true|yes)$/i.test(String(process.env.WOM_ALLOW_MASS_DEPARTURES || ""));
+// Discord nickname enforcement. Every active clan member should be wearing
+// their in-game name as their server nickname; there are no exemptions.
+// Nickname edits are rate-limited far more harshly than ordinary API calls,
+// so a pass applies at most this many changes, spaces them out, and stops
+// immediately (with a backoff) if Discord answers 429.
+const NICKNAME_SYNC_MAX_PER_PASS = Math.max(1, Number(process.env.NICKNAME_SYNC_MAX_PER_PASS) || 5);
+const NICKNAME_SYNC_SPACING_MS = Math.max(0, Number(process.env.NICKNAME_SYNC_SPACING_MS) || 2000);
+// A member the bot couldn't rename (missing permission, role hierarchy, guild
+// owner, no Discord match, ambiguous match) isn't retried every single pass —
+// staff get one alert and it's retried after this long.
+const NICKNAME_RETRY_COOLDOWN_MS = Math.max(60_000, Number(process.env.NICKNAME_RETRY_COOLDOWN_MS) || 6 * 60 * 60 * 1000);
+// Identical anomaly sets are only re-posted to Staff Alerts this often, so a
+// permanently-unfixable member doesn't spam the channel every 30 minutes.
+const NICKNAME_ANOMALY_REPEAT_MS = Math.max(60_000, Number(process.env.NICKNAME_ANOMALY_REPEAT_MS) || 6 * 60 * 60 * 1000);
 
 const UNVERIFIED_ROLE_ID    = "1547278787815804928";
 const CLAN_MEMBER_ROLE_ID   = "1546403975656505354";
@@ -197,6 +211,8 @@ const CLAN_ANNOUNCEMENTS_CHANNEL_ID = "1560034690340102164";
 // #server-logs is restricted to this one Discord account specifically, not a
 // role — so it stays private even if more people are ever given the Owner role.
 const SERVER_LOGS_OWNER_USER_ID = "351190870416031744";
+// Who gets pinged when the roster/rename/nickname sync needs a human.
+const STAFF_ANOMALY_PING_USER_ID = process.env.STAFF_ANOMALY_PING_USER_ID || SERVER_LOGS_OWNER_USER_ID;
 
 // ================= TICKETING SYSTEM =================
 const TICKET_CONTACT_CHANNEL_ID    = "1546566171317506098"; // Permanent panel w/ the dropdown lives here
@@ -477,6 +493,9 @@ const config = {
   rankListPage: 0,                    // 0-indexed; which 20-member page of the Rank List is shown
   supabase: null,                     // Initialized on startup or injected for tests
   womGroupFetcher: null,              // Optional override for testing Wise Old Man group fetches (groupId) => GroupDetails
+  nicknameSyncMaxPerPass: null,       // Defaults to NICKNAME_SYNC_MAX_PER_PASS; nickname changes applied per sync pass
+  nicknameSyncSpacingMs: null,        // Defaults to NICKNAME_SYNC_SPACING_MS; delay between nickname edits
+  nicknameSyncGuildId: null,          // Guild whose nicknames are enforced; resolved from the Staff Alert channel when unset
   hiscoreFetcher: null,               // Optional override for testing OSRS HiScores fetches
   geMappingFetcher: null,             // Optional override for testing GE /mapping fetches
   geLatestPriceFetcher: null,         // Optional override for testing GE /latest price fetches
@@ -5618,7 +5637,11 @@ function buildRankListPayload(members = [], asOfDate = new Date(), options = {})
     // Discord's 4096-char description limit — this chunking only kicks in
     // as a safety net for unusually long names/notes, so this page's own
     // content never silently gets cut off.
-    const MAX_DESC = 3900;
+    // Discord's embed description limit is 4096. The old 3900 value split an
+    // ordinary 15-member page (which renders at ~3989 chars) into a spurious
+    // "(Continued)" embed, so leave a smaller margin than before but still a
+    // real one.
+    const MAX_DESC = 4000;
     let currentChunk = "";
     let isFirstChunk = true;
 
@@ -6332,6 +6355,29 @@ async function reconcileClanMembersChecked(supabase, rows = [], options = {}) {
     /* hm_members may not exist yet (Honour Marks not set up) — degrade to RSN-only matching */
   }
 
+  // Wise Old Man confirmed renames (same playerId, new display name) are
+  // authoritative: the member's clan_members row is carried over under the new
+  // name, so tenure/XP history follows them. `options.renames` comes straight
+  // from the mirror diff, so it needs no Honour Marks link to work.
+  const keyOf = (name) => String(name || "").trim().toLowerCase();
+  const aliasOldByNew = new Map(); // newName(lower) -> oldName(lower)
+  for (const r of options.renames || []) {
+    if (!r?.from || !r?.to) continue;
+    const fromKey = keyOf(r.from);
+    const toKey = keyOf(r.to);
+    if (fromKey && toKey && fromKey !== toKey) aliasOldByNew.set(toKey, fromKey);
+  }
+  // The Honour Marks link may still be registered under the member's OLD name
+  // until they re-register, so resolve through the alias too.
+  const hmLinkFor = (key) => hmRsnToUserId.get(key) || hmRsnToUserId.get(aliasOldByNew.get(key) || "") || null;
+  // An old name that some OTHER roster row still owns exactly must never be
+  // handed to the renamed player — that would merge two people.
+  const exactMatchedIds = new Set();
+  for (const key of uploadedByKey.keys()) {
+    const row = existingByKey.get(key);
+    if (row) exactMatchedIds.add(row.id);
+  }
+
   // Resolve the complete WOM roster before writing. A stale HM registration
   // must never steal an exact-name row or claim the same member twice.
   const planned = new Map();
@@ -6340,12 +6386,22 @@ async function reconcileClanMembersChecked(supabase, rows = [], options = {}) {
   const skippedKeys = new Set();
   for (const [key] of uploadedByKey) {
     const exact = existingByKey.get(key);
-    const linkedId = hmRsnToUserId.get(key);
+    const aliasOldKey = aliasOldByNew.get(key) || null;
+    const aliasRowCandidate = aliasOldKey ? existingByKey.get(aliasOldKey) : null;
+    const aliasRow = aliasRowCandidate && !exactMatchedIds.has(aliasRowCandidate.id) ? aliasRowCandidate : null;
+    // The Honour Marks link may still be registered under the OLD name until
+    // the member re-registers — use it either way so a rename is recognised
+    // even when the HM table hasn't caught up yet.
+    const linkedId = hmLinkFor(key);
     const linked = linkedId && existingByUserId.get(linkedId);
-    if (exact && linked && exact.id !== linked.id) {
+    const competingRow =
+      (linked && exact && linked.id !== exact.id) || (aliasRow && exact && aliasRow.id !== exact.id);
+    if (competingRow) {
+      // The new name already belongs to a different clan row. Never merge two
+      // members through this path — a human has to look.
       review.add(exact.rsn); skippedKeys.add(key); continue;
     }
-    const match = exact || linked;
+    const match = exact || linked || aliasRow;
     if (exact?.user_id && linkedId && String(exact.user_id) !== linkedId) {
       review.add(exact.rsn); skippedKeys.add(key); continue;
     }
@@ -6403,6 +6459,7 @@ async function reconcileClanMembersChecked(supabase, rows = [], options = {}) {
   const added = [];
   const reactivated = [];
   const renamed = [];
+  const appliedRenames = []; // { id, from, to, userId } — structured form of `renamed`
   const markedLeft = [];
   const claimedIds = new Set();
 
@@ -6411,7 +6468,7 @@ async function reconcileClanMembersChecked(supabase, rows = [], options = {}) {
   // rename), falling back to a plain RSN match for members with no Honour
   // Marks link.
   for (const [key, uploaded] of uploadedByKey.entries()) {
-    const linkedUserId = hmRsnToUserId.get(key) || null;
+    const linkedUserId = hmLinkFor(key);
     const existing = planned.get(key);
     // Leave unresolved names uninserted so retries cannot erase ambiguity.
     if (skippedKeys.has(key) || (departuresDeferred && (!existing || String(existing.rsn || "").trim().toLowerCase() !== key))) {
@@ -6461,7 +6518,10 @@ async function reconcileClanMembersChecked(supabase, rows = [], options = {}) {
 
     if (needsUpdate) {
       if (!existing.active) reactivated.push(uploaded.rsn);
-      if (isRename) renamed.push(`${existing.rsn} \u2192 ${uploaded.rsn}`);
+      if (isRename) {
+        renamed.push(`${existing.rsn} \u2192 ${uploaded.rsn}`);
+        appliedRenames.push({ id: existing.id, from: existing.rsn, to: uploaded.rsn, userId: resolvedUserId || null });
+      }
       await checked(supabase
         .from("clan_members")
         .update({
@@ -6505,6 +6565,7 @@ async function reconcileClanMembersChecked(supabase, rows = [], options = {}) {
     added,
     reactivated,
     renamed,
+    appliedRenames,
     markedLeft,
     departuresDeferred,
     deferredNames,
@@ -6517,13 +6578,39 @@ let womSyncInFlight = null; // shared Promise while a sync is running
 let lastWomSyncAt = 0; // ms epoch of the last successful WOM fetch
 let lastWomSyncResult = null; // result of the last successful sync (freshness cache)
 
+let womSyncStateLegacyWarned = false;
+
 async function recordWomSyncState(supabase, patch) {
   if (!supabase) return;
+  const base = { id: 1, group_id: WOM_GROUP_ID, updated_at: new Date().toISOString(), ...patch };
+  const write = async (payload) => {
+    const { error } = await supabase.from("wom_sync_state").upsert(payload, { onConflict: "id" });
+    return error || null;
+  };
   try {
-    await supabase.from("wom_sync_state").upsert(
-      { id: 1, group_id: WOM_GROUP_ID, updated_at: new Date().toISOString(), ...patch },
-      { onConflict: "id" }
-    );
+    const error = await write(base);
+    if (!error) return;
+    // A database created before the rename/nickname columns existed rejects the
+    // WHOLE upsert, which would silently freeze the status row. Retry with the
+    // older shape so last_attempt_at/last_success_at keep flowing.
+    const legacy = { ...base };
+    for (const key of [
+      "last_renamed_count",
+      "last_nickname_sync_at",
+      "last_nickname_changes",
+      "last_nickname_anomalies",
+    ]) {
+      delete legacy[key];
+    }
+    const retryError = await write(legacy);
+    if (retryError) throw new Error(retryError.message || String(retryError));
+    if (!womSyncStateLegacyWarned) {
+      womSyncStateLegacyWarned = true;
+      console.warn(
+        "[WomSync] wom_sync_state is missing the rename/nickname columns — " +
+          "run the Wise Old Man section of supabase_schema.sql in Supabase to record them."
+      );
+    }
   } catch {
     /* wom_sync_state may not exist yet (SQL migration not run) — the mirror
        and clan_members sync below still proceed; this is only a status row. */
@@ -6551,6 +6638,22 @@ async function syncWomMirror(supabase, mirrorRows, groupId = WOM_GROUP_ID) {
   const currentIds = new Set(mirrorRows.map((r) => Number(r.player_id)));
   const added = mirrorRows.filter((r) => !prevByPlayerId.has(Number(r.player_id))).map((r) => r.rsn);
   const left = (previous || []).filter((r) => !currentIds.has(Number(r.player_id))).map((r) => r.rsn);
+  // A stable WOM `playerId` that comes back under a different display name is
+  // a CONFIRMED in-game rename — the RuneScape account is the same, only the
+  // name changed. That is far stronger evidence than matching RSN text or a
+  // Discord nickname, and it is what lets tenure XP, Honour Marks XP and the
+  // server nickname follow the person instead of treating the rename as one
+  // member leaving and a stranger joining.
+  const renames = mirrorRows
+    .filter((r) => {
+      const before = prevByPlayerId.get(Number(r.player_id));
+      return before && String(before).trim().toLowerCase() !== String(r.rsn).trim().toLowerCase();
+    })
+    .map((r) => ({
+      playerId: Number(r.player_id),
+      from: String(prevByPlayerId.get(Number(r.player_id))),
+      to: r.rsn,
+    }));
 
   const nowIso = new Date().toISOString();
   if (mirrorRows.length > 0) {
@@ -6571,7 +6674,445 @@ async function syncWomMirror(supabase, mirrorRows, groupId = WOM_GROUP_ID) {
     if (deleteErr) throw new Error(deleteErr.message || String(deleteErr));
   }
 
-  return { added, left, hadPrevious: (previous || []).length > 0 };
+  return { added, left, renames, hadPrevious: (previous || []).length > 0 };
+}
+
+/**
+ * Records every name a WOM player has been seen under (including the
+ * pre-rename name, which the mirror no longer holds). Best-effort: the table
+ * may not exist yet on an older database, and this is an audit trail — the
+ * mirror and clan_members are what actually drive the sync.
+ */
+async function recordWomNameHistory(supabase, mirrorRows, groupId = WOM_GROUP_ID, renames = []) {
+  if (!supabase || mirrorRows.length === 0) return;
+  try {
+    const nowIso = new Date().toISOString();
+    const entries = new Map();
+    for (const r of mirrorRows) {
+      entries.set(`${Number(r.player_id)}|${String(r.rsn).trim().toLowerCase()}`, {
+        group_id: Number(groupId),
+        player_id: Number(r.player_id),
+        rsn: r.rsn,
+        last_seen_at: nowIso,
+      });
+    }
+    // The old name is no longer in the mirror the moment the rename lands, so
+    // record it explicitly — this is the row that proves the rename happened.
+    for (const rename of renames) {
+      const key = `${Number(rename.playerId)}|${String(rename.from).trim().toLowerCase()}`;
+      if (!entries.has(key)) {
+        entries.set(key, {
+          group_id: Number(groupId),
+          player_id: Number(rename.playerId),
+          rsn: rename.from,
+          last_seen_at: nowIso,
+        });
+      }
+    }
+    const { error } = await supabase.from("wom_player_name_history").upsert(
+      Array.from(entries.values()),
+      { onConflict: "group_id,player_id,rsn" }
+    );
+    if (error) throw new Error(error.message || String(error));
+  } catch (err) {
+    console.warn(
+      `[WomSync] Could not record wom_player_name_history: ${err.message}. ` +
+        `Run the Wise Old Man section of supabase_schema.sql in Supabase.`
+    );
+  }
+}
+
+// ---- Discord nickname enforcement ----
+// Every active clan member should be wearing their in-game name as their
+// server nickname, with no exemptions. This runs at the end of each WOM sync:
+// it changes only names that are actually wrong, so the steady-state cost is
+// zero API calls. Members the bot cannot fix (missing Discord match, role
+// hierarchy, server owner, over-long name) are reported to Staff Alerts with a
+// ping instead of being silently skipped or retried every 30 minutes.
+const nicknameRetryCooldowns = new Map(); // userId -> { until, reason }
+let nicknameRateLimitBackoffUntil = 0; // set when Discord answers 429
+let lastNicknameAnomalySignature = null;
+let lastNicknameAnomalyAt = 0;
+
+const nicknameKey = (name) => String(name || "").trim().toLowerCase();
+
+function isNicknameRateLimitError(err) {
+  const status = err?.status ?? err?.httpStatus ?? err?.code;
+  if (Number(status) === 429) return true;
+  return /rate limit|too many requests/i.test(String(err?.message || ""));
+}
+
+function nicknameErrorReason(err) {
+  const code = Number(err?.code ?? err?.rawError?.code);
+  if (code === 50013) {
+    return "the bot lacks Manage Nicknames or its role is below this member's highest role";
+  }
+  if (code === 50035) return "Discord rejected the name as invalid";
+  if (err?.message) return err.message.slice(0, 180);
+  return "unknown Discord error";
+}
+
+/**
+ * The one guild whose nicknames this bot manages. Resolved from the Staff Alert
+ * channel (where the clan lives) so a bot that also sits in an unrelated server
+ * can never start renaming people there.
+ */
+async function resolveNicknameSyncGuild() {
+  if (config.nicknameSyncGuildId) {
+    return client.guilds.cache.get(String(config.nicknameSyncGuildId)) || null;
+  }
+  const cachedChannel = client.channels?.cache?.get?.(STAFF_ALERT_CHANNEL_ID);
+  if (cachedChannel?.guildId) return client.guilds.cache.get(cachedChannel.guildId) || null;
+  if (client.guilds.cache.size === 1) return client.guilds.cache.first();
+  const fetched = await client.channels.fetch(STAFF_ALERT_CHANNEL_ID).catch(() => null);
+  if (fetched?.guildId) return client.guilds.cache.get(fetched.guildId) || null;
+  return null;
+}
+
+/** Ensures the guild member cache is populated enough to match by nickname. */
+async function refreshGuildMemberCache(guild) {
+  const cache = guild?.members?.cache || null;
+  const expected = Number(guild?.memberCount) || 0;
+  if (guild?.members?.fetch && (!cache || cache.size < expected)) {
+    await guild.members.fetch({ time: 30000 }).catch((err) => {
+      console.warn(`[NicknameSync] Could not fetch full member list for guild ${guild.id}: ${err.message}`);
+    });
+  }
+  return guild?.members?.cache || null;
+}
+
+/**
+ * Resolves the Discord member behind one roster row. Resolution order is the
+ * same one the rest of the bot relies on:
+ *   1. the linked Discord account (clan_members.user_id / Honour Marks),
+ *   2. a server nickname that already equals the in-game name,
+ *   3. a server nickname that equals the PREVIOUS in-game name (a rename the
+ *      mirror just confirmed — their nickname still says the old name).
+ */
+async function resolveGuildMemberForNickname(guild, byNickname, target) {
+  if (target.userId) {
+    const cached = guild.members.cache.get(String(target.userId));
+    if (cached) return { member: cached };
+    const fetched = await guild.members.fetch(String(target.userId)).catch(() => null);
+    if (fetched) return { member: fetched };
+  }
+  const candidates = [];
+  for (const name of [target.rsn, target.previousRsn]) {
+    const key = nicknameKey(name);
+    if (!key) continue;
+    for (const gm of byNickname.get(key) || []) {
+      if (!candidates.includes(gm)) candidates.push(gm);
+    }
+  }
+  if (candidates.length === 1) return { member: candidates[0] };
+  if (candidates.length > 1) {
+    return {
+      member: null,
+      reason:
+        `multiple Discord members match the in-game name (${candidates
+          .map((gm) => gm.user?.username || gm.id)
+          .slice(0, 4)
+          .join(", ")}) — fix by setting the right nickname once`,
+    };
+  }
+  return {
+    member: null,
+    reason: target.userId
+      ? `user <@${target.userId}> is not in this server`
+      : "no Discord member matches this in-game name (no linked account and no matching nickname)",
+  };
+}
+
+/**
+ * Brings every active clan member's server nickname in line with their
+ * in-game name. Returns a report; never throws for individual members.
+ */
+async function syncClanMemberNicknames(supabase, options = {}) {
+  const report = { ok: true, checked: 0, changes: [], anomalies: [], pending: 0, rateLimited: false, skipped: null };
+  if (!client?.guilds?.cache?.size) {
+    report.skipped = "no guilds cached yet";
+    return report;
+  }
+  if (!supabase) {
+    report.ok = false;
+    report.skipped = "Supabase not configured";
+    return report;
+  }
+  if (nicknameRateLimitBackoffUntil > Date.now()) {
+    report.rateLimited = true;
+    report.skipped = "waiting out a Discord nickname rate limit";
+    return report;
+  }
+
+  const { data: memberRows, error } = await supabase
+    .from("clan_members")
+    .select("rsn, user_id, active")
+    .eq("active", true);
+  if (error) {
+    report.ok = false;
+    report.skipped = error.message || "could not read clan_members";
+    return report;
+  }
+
+  // Honour Marks links resolve a Discord account when clan_members.user_id is
+  // still empty (members who registered there but never onboarded here).
+  const hmByRsn = new Map();
+  try {
+    const { data: hmRows } = await supabase.from("hm_members").select("user_id, rsn");
+    for (const row of hmRows || []) {
+      if (row?.rsn && row?.user_id) hmByRsn.set(nicknameKey(row.rsn), String(row.user_id));
+    }
+  } catch {
+    /* Honour Marks not set up on this database */
+  }
+
+  const targets = new Map(); // lowercased in-game name -> target
+  for (const row of memberRows || []) {
+    const rsn = String(row?.rsn || "").trim();
+    if (!rsn) continue;
+    const key = nicknameKey(rsn);
+    targets.set(key, {
+      rsn,
+      userId: row.user_id ? String(row.user_id) : hmByRsn.get(key) || null,
+      previousRsn: null,
+    });
+  }
+  // A rename the mirror confirmed for someone who has no clan_members row yet
+  // (first sync after the switch-over, or a brand-new member) still deserves a
+  // nickname fix — resolve them by their old nickname.
+  for (const rename of options.renames || []) {
+    const to = String(rename?.to || "").trim();
+    if (!to) continue;
+    const key = nicknameKey(to);
+    const existing = targets.get(key);
+    if (existing) {
+      existing.previousRsn = rename.from ? String(rename.from) : null;
+      if (!existing.userId) existing.userId = null;
+      continue;
+    }
+    targets.set(key, { rsn: to, userId: null, previousRsn: rename.from ? String(rename.from) : null });
+  }
+
+  const clanGuild = await resolveNicknameSyncGuild();
+  if (!clanGuild) {
+    report.skipped = "could not determine the clan's Discord server";
+    console.warn("[NicknameSync] Could not determine the clan's Discord server — skipping nickname enforcement.");
+    return report;
+  }
+
+  for (const guild of [clanGuild]) {
+    const cache = await refreshGuildMemberCache(guild);
+    if (!cache) continue;
+
+    // nickname (and account username, for members who never set one) -> members
+    const byNickname = new Map();
+    for (const gm of cache.values()) {
+      for (const candidate of [gm.nickname, gm.user?.username]) {
+        const key = nicknameKey(candidate);
+        if (!key) continue;
+        const list = byNickname.get(key) || [];
+        if (!list.includes(gm)) list.push(gm);
+        byNickname.set(key, list);
+      }
+    }
+
+    for (const target of targets.values()) {
+      report.checked += 1;
+      const resolved = await resolveGuildMemberForNickname(guild, byNickname, target);
+      if (!resolved.member) {
+        report.anomalies.push({ rsn: target.rsn, userId: target.userId, reason: resolved.reason });
+        continue;
+      }
+      const gm = resolved.member;
+      const currentNick = gm.nickname ?? gm.user?.username ?? "";
+      if (nicknameKey(currentNick) === nicknameKey(target.rsn)) continue; // already correct
+      if (gm.user?.bot) continue; // bots aren't clan members
+
+      const cooldown = nicknameRetryCooldowns.get(String(gm.id));
+      if (cooldown && cooldown.until > Date.now()) continue; // already reported, waiting
+
+      if (String(guild.ownerId) === String(gm.id)) {
+        report.anomalies.push({
+          rsn: target.rsn,
+          userId: gm.id,
+          reason: "they own the server, and Discord never lets a bot change an owner's nickname — they have to set it themselves",
+        });
+        nicknameRetryCooldowns.set(String(gm.id), { until: Date.now() + NICKNAME_RETRY_COOLDOWN_MS });
+        continue;
+      }
+      if (target.rsn.length > 32) {
+        report.anomalies.push({
+          rsn: target.rsn,
+          userId: gm.id,
+          reason: `the in-game name is ${target.rsn.length} characters and Discord nicknames max out at 32`,
+        });
+        continue;
+      }
+      const maxPerPass = Number(config.nicknameSyncMaxPerPass) > 0 ? Number(config.nicknameSyncMaxPerPass) : NICKNAME_SYNC_MAX_PER_PASS;
+      if (report.changes.length >= maxPerPass) {
+        report.pending += 1;
+        continue;
+      }
+
+      try {
+        await gm.setNickname(
+          target.rsn,
+          target.previousRsn
+            ? `Wise Old Man confirmed rename: ${target.previousRsn} → ${target.rsn}`
+            : "Wise Old Man roster sync — nickname matched to in-game name"
+        );
+        nicknameRetryCooldowns.delete(String(gm.id));
+        report.changes.push({
+          userId: gm.id,
+          from: currentNick || "(none)",
+          to: target.rsn,
+          previousRsn: target.previousRsn,
+        });
+        console.log(
+          `[NicknameSync] ${currentNick || "(no nickname)"} → ${target.rsn} (${gm.user?.username || gm.id})` +
+            (target.previousRsn ? ` [confirmed rename from ${target.previousRsn}]` : "")
+        );
+        const spacingMs =
+          config.nicknameSyncSpacingMs == null ? NICKNAME_SYNC_SPACING_MS : Number(config.nicknameSyncSpacingMs);
+        if (spacingMs > 0) await sleep(spacingMs);
+      } catch (err) {
+        if (isNicknameRateLimitError(err)) {
+          const retrySeconds = Number(err?.rawError?.retry_after ?? err?.retryAfter) || 60;
+          nicknameRateLimitBackoffUntil = Date.now() + Math.min(15 * 60 * 1000, Math.max(5_000, retrySeconds * 1000));
+          report.rateLimited = true;
+          console.warn(
+            `[NicknameSync] Discord rate limit hit — pausing nickname changes for ` +
+              `${Math.round((nicknameRateLimitBackoffUntil - Date.now()) / 1000)}s. Remaining members keep their old nickname until the next pass.`
+          );
+          break;
+        }
+        const reason = nicknameErrorReason(err);
+        report.anomalies.push({ rsn: target.rsn, userId: gm.id, reason });
+        nicknameRetryCooldowns.set(String(gm.id), { until: Date.now() + NICKNAME_RETRY_COOLDOWN_MS });
+        console.warn(`[NicknameSync] Could not rename ${target.rsn} (${gm.user?.username || gm.id}): ${reason}`);
+      }
+    }
+    if (report.rateLimited) break;
+  }
+
+  return report;
+}
+
+/**
+ * Posts nickname changes and anything needing a human to Staff Alerts, pinging
+ * the configured owner for anomalies. Identical anomaly sets are suppressed for
+ * NICKNAME_ANOMALY_REPEAT_MS so a permanent problem doesn't spam every pass.
+ */
+async function reportNicknameSyncToStaff(report) {
+  const changes = report?.changes || [];
+  const anomalies = report?.anomalies || [];
+  if (changes.length === 0 && anomalies.length === 0) return null;
+
+  const signature = anomalies
+    .map((a) => `${nicknameKey(a.rsn)}|${a.userId || ""}|${a.reason}`)
+    .sort()
+    .join("|");
+  const now = Date.now();
+  if (
+    signature &&
+    signature === lastNicknameAnomalySignature &&
+    now - lastNicknameAnomalyAt < NICKNAME_ANOMALY_REPEAT_MS
+  ) {
+    return null; // already reported this exact set recently
+  }
+
+  const channel = await getStaffAlertChannel();
+  if (!channel) return null;
+
+  const fmt = (list) =>
+    list
+      .slice(0, 10)
+      .map((line) => `• ${line}`)
+      .join("\n")
+      .slice(0, 1024) || "None";
+
+  const embed = new EmbedBuilder()
+    .setColor(anomalies.length > 0 ? COLOR.bad : COLOR.ok)
+    .setTitle(anomalies.length > 0 ? "Nickname Sync — Needs a Human" : "Nickname Sync")
+    .setTimestamp(new Date())
+    .setDescription(
+      anomalies.length > 0
+        ? "The bot keeps every clan member's server nickname matching their in-game name, but these need someone to step in:"
+        : "These server nicknames were updated to match the in-game name."
+    );
+
+  if (changes.length > 0) {
+    embed.addFields({
+      name: `Updated (${changes.length})`,
+      value: fmt(changes.map((c) => `${c.from} → **${c.to}** (<@${c.userId}>)`)),
+    });
+  }
+  if (anomalies.length > 0) {
+    embed.addFields({
+      name: `Could not fix (${anomalies.length})`,
+      value: fmt(anomalies.map((a) => `**${a.rsn}**${a.userId ? ` (<@${a.userId}>)` : ""} — ${a.reason}`)),
+    });
+  }
+  if (Number(report?.pending) > 0) {
+    embed.setFooter({
+      text: `${report.pending} more nickname change(s) queued for later passes (Discord rate limits nickname edits).`,
+    });
+  }
+
+  const payload = {
+    content: anomalies.length > 0 ? `<@${STAFF_ANOMALY_PING_USER_ID}> nickname sync needs you.` : "",
+    embeds: [embed],
+    allowedMentions: { users: [String(STAFF_ANOMALY_PING_USER_ID)] },
+  };
+  const sent = await channel.send(payload).catch((err) => {
+    console.warn("[NicknameSync] Could not post staff alert:", err.message);
+    return null;
+  });
+  if (anomalies.length > 0) {
+    lastNicknameAnomalySignature = signature;
+    lastNicknameAnomalyAt = now;
+  }
+  return sent;
+}
+
+/** Moves queued Honour Marks XP rows onto the member's new in-game name. */
+async function rewritePendingXpOnRename(supabase, renames = []) {
+  let updated = 0;
+  for (const rename of renames) {
+    if (!rename?.from || !rename?.to) continue;
+    try {
+      const { error } = await supabase
+        .from("pending_rank_xp")
+        .update({ rsn: rename.to })
+        .eq("rsn", rename.from)
+        .is("consumed_at", null);
+      if (error) throw new Error(error.message || String(error));
+      updated += 1;
+    } catch (err) {
+      console.warn(`[WomSync] Could not move pending rank XP for ${rename.from} → ${rename.to}: ${err.message}`);
+    }
+  }
+  return updated;
+}
+
+/**
+ * Keeps Honour Marks' own identity row pointing at the member's current
+ * in-game name. HM resolves players by Discord user_id, so a stale rsn there is
+ * cosmetic — but leaving it stale is exactly the "hunt them down" problem, so
+ * a confirmed rename updates it when we know the Discord account.
+ */
+async function syncHonourMarksRsnForRename(supabase, userId, newRsn) {
+  if (!supabase || !userId || !newRsn) return false;
+  try {
+    const { error } = await supabase.from("hm_members").update({ rsn: newRsn }).eq("user_id", String(userId));
+    if (error) throw new Error(error.message || String(error));
+    return true;
+  } catch (err) {
+    if (!/does not exist|relation/i.test(String(err.message || ""))) {
+      console.warn(`[WomSync] Could not update hm_members.rsn for ${userId}: ${err.message}`);
+    }
+    return false;
+  }
 }
 
 /**
@@ -6619,7 +7160,7 @@ async function syncWomRoster(supabase, options = {}) {
       return { ok: false, error: errMsg };
     }
 
-    let mirrorDiff = { added: [], left: [], hadPrevious: false };
+    let mirrorDiff = { added: [], left: [], renames: [], hadPrevious: false };
     try {
       mirrorDiff = await syncWomMirror(supabase, memberships, WOM_GROUP_ID);
     } catch (err) {
@@ -6632,6 +7173,10 @@ async function syncWomRoster(supabase, options = {}) {
       );
     }
 
+    // A mirror write failure (above) leaves the default shape, which has no
+    // renames — normalise so every later use can assume an array.
+    if (!Array.isArray(mirrorDiff.renames)) mirrorDiff.renames = [];
+
     // The guard needs a previous mirror to compare against: the first sync
     // after the switch-over establishes the baseline (a long-stale manual list
     // legitimately shows a batch of departures), every later sync is guarded.
@@ -6640,6 +7185,9 @@ async function syncWomRoster(supabase, options = {}) {
       massDepartureGuard: useMassDepartureGuard
         ? { min: WOM_MASS_DEPARTURE_MIN, ratio: WOM_MASS_DEPARTURE_RATIO }
         : null,
+      // Same playerId, new display name — a confirmed in-game rename. This is
+      // what carries tenure/XP across instead of "left + joined".
+      renames: mirrorDiff.renames,
     });
     if (!result.ok) {
       // The guard already logged its own (much more specific) explanation.
@@ -6653,19 +7201,61 @@ async function syncWomRoster(supabase, options = {}) {
       return { ...result, mirrorAdded: mirrorDiff.added, mirrorLeft: mirrorDiff.left };
     }
 
+    // Audit trail of every name each WOM player has appeared under, so a rename
+    // is visible even if it happened between two distant syncs.
+    await recordWomNameHistory(supabase, memberships, WOM_GROUP_ID, mirrorDiff.renames);
+
+    // Honour Marks XP that was queued under the old name follows the member.
+    const pendingXpMoved = await rewritePendingXpOnRename(supabase, mirrorDiff.renames);
+    // Keep Honour Marks' own identity row on the new name too, so its displays
+    // and any rsn-keyed path stay correct without the member re-registering.
+    for (const rename of result.appliedRenames || []) {
+      if (rename.userId) await syncHonourMarksRsnForRename(supabase, rename.userId, rename.to);
+    }
+
+    // Everyone's server nickname should match their in-game name. Runs last so
+    // a just-confirmed rename is applied in the same pass.
+    let nicknameReport = null;
+    try {
+      nicknameReport = await syncClanMemberNicknames(supabase, { renames: mirrorDiff.renames });
+      await reportNicknameSyncToStaff(nicknameReport);
+      if (nicknameReport.changes.length > 0 || nicknameReport.anomalies.length > 0) {
+        console.log(
+          `[WomSync] Nickname sync: ${nicknameReport.changes.length} updated, ` +
+            `${nicknameReport.anomalies.length} needing a human, ${nicknameReport.pending} queued.`
+        );
+      }
+    } catch (err) {
+      console.error("[WomSync] Nickname enforcement failed:", err.message);
+    }
+
     lastWomSyncAt = Date.now();
-    lastWomSyncResult = { ...result, mirrorAdded: mirrorDiff.added, mirrorLeft: mirrorDiff.left };
+    lastWomSyncResult = {
+      ...result,
+      mirrorAdded: mirrorDiff.added,
+      mirrorLeft: mirrorDiff.left,
+      womRenames: mirrorDiff.renames,
+      nicknameChanges: nicknameReport?.changes || [],
+      nicknameAnomalies: nicknameReport?.anomalies || [],
+      nicknamePending: nicknameReport?.pending || 0,
+      pendingXpMoved,
+    };
     await recordWomSyncState(supabase, {
       last_success_at: new Date().toISOString(),
       last_member_count: rows.length,
       last_added_count: result.added.length,
       last_left_count: result.markedLeft.length,
+      last_renamed_count: mirrorDiff.renames.length,
+      last_nickname_sync_at: new Date().toISOString(),
+      last_nickname_changes: nicknameReport?.changes.length || 0,
+      last_nickname_anomalies: nicknameReport?.anomalies.length || 0,
       last_error: null,
     });
     console.log(
       `[WomSync] Synced group ${WOM_GROUP_ID}: ${rows.length} member(s), ` +
         `${result.added.length} added, ${result.markedLeft.length} marked left, ` +
-        `${result.renamed.length} renamed${result.departuresDeferred ? " (departures deferred for review)" : ""}.`
+        `${result.renamed.length} renamed${result.departuresDeferred ? " (departures deferred for review)" : ""}` +
+        `${mirrorDiff.renames.length > 0 ? ` [WOM-confirmed: ${mirrorDiff.renames.map((r) => `${r.from} → ${r.to}`).join(", ")}]` : ""}.`
     );
     return lastWomSyncResult;
   })();
@@ -8252,12 +8842,33 @@ function buildWomSyncResultEmbed(result) {
     );
   }
   if (Array.isArray(result.renamed) && result.renamed.length > 0) {
-    // In-game name changes recognized via the member's linked Honour Marks
-    // `/register` account — their existing tenure/XP row was updated in place,
-    // not treated as one member leaving and a different one joining.
+    // In-game name changes recognized via Wise Old Man's stable playerId (or
+    // the member's linked Honour Marks account) — their existing tenure/XP row
+    // was updated in place, not treated as one member leaving and a different
+    // one joining.
     embed.addFields({
       name: "Renamed (same member, tenure kept)",
       value: `${result.renamed.length} (${preview(result.renamed)})`,
+      inline: false,
+    });
+  }
+  if (Array.isArray(result.nicknameChanges) && result.nicknameChanges.length > 0) {
+    embed.addFields({
+      name: "Server nicknames updated",
+      value: `${result.nicknameChanges.length} (${preview(result.nicknameChanges.map((c) => `${c.from} → ${c.to}`))})`,
+      inline: false,
+    });
+  }
+  if (Array.isArray(result.nicknameAnomalies) && result.nicknameAnomalies.length > 0) {
+    embed.addFields({
+      name: "Nicknames needing a human",
+      value: `${result.nicknameAnomalies.length} — see Staff Alerts (I've pinged you there).`,
+      inline: false,
+    });
+  } else if (Number(result.nicknamePending) > 0) {
+    embed.addFields({
+      name: "Nickname changes queued",
+      value: `${result.nicknamePending} more will be applied on later passes (Discord limits nickname edits).`,
       inline: false,
     });
   }
@@ -11449,11 +12060,20 @@ module.exports = {
   startRankingSyncLoop,
   WOM_GROUP_ID,
   WOM_API_BASE,
+  STAFF_ANOMALY_PING_USER_ID,
   mapWomGroupDetailsToRows,
   fetchWomGroupDetails,
   reconcileClanMembers,
   syncWomMirror,
   syncWomRoster,
+  recordWomNameHistory,
+  syncClanMemberNicknames,
+  reportNicknameSyncToStaff,
+  rewritePendingXpOnRename,
+  syncHonourMarksRsnForRename,
+  resolveGuildMemberForNickname,
+  resolveNicknameSyncGuild,
+  NICKNAME_SYNC_MAX_PER_PASS,
   buildWomSyncResultEmbed,
   onWomSyncButton,
   onLegacyRosterUploadButton,
