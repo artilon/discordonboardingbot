@@ -496,6 +496,7 @@ const config = {
   nicknameSyncMaxPerPass: null,       // Defaults to NICKNAME_SYNC_MAX_PER_PASS; nickname changes applied per sync pass
   nicknameSyncSpacingMs: null,        // Defaults to NICKNAME_SYNC_SPACING_MS; delay between nickname edits
   nicknameSyncGuildId: null,          // Guild whose nicknames are enforced; resolved from the Staff Alert channel when unset
+  nicknameSyncAlerts: /^(1|true|yes)$/i.test(String(process.env.NICKNAME_SYNC_ALERTS || "")), // Opt-in staff report; off by default so Staff Alerts stays rank-ups + departures only
   hiscoreFetcher: null,               // Optional override for testing OSRS HiScores fetches
   geMappingFetcher: null,             // Optional override for testing GE /mapping fetches
   geLatestPriceFetcher: null,         // Optional override for testing GE /latest price fetches
@@ -6999,9 +7000,11 @@ async function syncClanMemberNicknames(supabase, options = {}) {
 }
 
 /**
- * Posts nickname changes and anything needing a human to Staff Alerts, pinging
- * the configured owner for anomalies. Identical anomaly sets are suppressed for
- * NICKNAME_ANOMALY_REPEAT_MS so a permanent problem doesn't spam every pass.
+ * Optional staff report for nickname work (off by default — Staff Alerts is
+ * reserved for rank-up and departure alerts, and unmatched names are usually
+ * alts or members outside the Discord server). Enabled with
+ * NICKNAME_SYNC_ALERTS=true; also exported so it can be run deliberately.
+ * Identical anomaly sets are suppressed for NICKNAME_ANOMALY_REPEAT_MS.
  */
 async function reportNicknameSyncToStaff(report) {
   const changes = report?.changes || [];
@@ -7218,11 +7221,21 @@ async function syncWomRoster(supabase, options = {}) {
     let nicknameReport = null;
     try {
       nicknameReport = await syncClanMemberNicknames(supabase, { renames: mirrorDiff.renames });
-      await reportNicknameSyncToStaff(nicknameReport);
-      if (nicknameReport.changes.length > 0 || nicknameReport.anomalies.length > 0) {
+      // Staff Alerts is reserved for rank-ups and departures. Unmatched names
+      // are mostly alts and clan members who aren't in the Discord server, so
+      // they are skipped quietly and only logged here (and counted in the sync
+      // result). Set NICKNAME_SYNC_ALERTS=true if a running report is ever
+      // wanted again.
+      if (config.nicknameSyncAlerts) await reportNicknameSyncToStaff(nicknameReport);
+      if (
+        nicknameReport.changes.length > 0 ||
+        nicknameReport.anomalies.length > 0 ||
+        nicknameReport.pending > 0
+      ) {
         console.log(
           `[WomSync] Nickname sync: ${nicknameReport.changes.length} updated, ` +
-            `${nicknameReport.anomalies.length} needing a human, ${nicknameReport.pending} queued.`
+            `${nicknameReport.anomalies.length} skipped (no matching Discord member), ` +
+            `${nicknameReport.pending} queued.`
         );
       }
     } catch (err) {
@@ -8860,9 +8873,11 @@ function buildWomSyncResultEmbed(result) {
     });
   }
   if (Array.isArray(result.nicknameAnomalies) && result.nicknameAnomalies.length > 0) {
+    // Usually alts or clan members who aren't in the Discord server — not an
+    // error, and deliberately not a Staff Alert.
     embed.addFields({
-      name: "Nicknames needing a human",
-      value: `${result.nicknameAnomalies.length} — see Staff Alerts (I've pinged you there).`,
+      name: "Names with no Discord match (skipped)",
+      value: `${result.nicknameAnomalies.length} — alts or members not in the server.`,
       inline: false,
     });
   } else if (Number(result.nicknamePending) > 0) {
