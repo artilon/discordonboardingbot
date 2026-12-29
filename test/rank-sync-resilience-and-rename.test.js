@@ -253,7 +253,7 @@ function makeFakeSupabase(tables) {
       }),
     });
 
-    const result1 = await bot.importRosterRows(fakeSupabase1, [{ rsn: "NewName", joined_date: "2026-01-01" }]);
+    const result1 = await bot.reconcileClanMembers(fakeSupabase1, [{ rsn: "NewName", joined_date: "2026-01-01" }]);
 
     check("a renamed member is NOT inserted as a brand new row", inserts.length === 0);
     check("a renamed member's existing row is updated instead", updates.some((u) => u.id === 1 && u.patch.rsn === "NewName"));
@@ -276,7 +276,7 @@ function makeFakeSupabase(tables) {
       hm_members: makeTable({ select: async () => ({ data: [], error: null }) }),
     });
 
-    const result2 = await bot.importRosterRows(fakeSupabase2, [{ rsn: "BrandNewPerson", joined_date: "2026-01-01" }]);
+    const result2 = await bot.reconcileClanMembers(fakeSupabase2, [{ rsn: "BrandNewPerson", joined_date: "2026-01-01" }]);
     check(
       "ordinary missing member is marked left",
       result2.ok && !result2.departuresDeferred && result2.markedLeft.includes("StillOldName")
@@ -302,7 +302,7 @@ function makeFakeSupabase(tables) {
       }),
     });
 
-    const result3 = await bot.importRosterRows(fakeSupabase3, [{ rsn: "AlreadyRegistered", joined_date: "2026-01-01" }]);
+    const result3 = await bot.reconcileClanMembers(fakeSupabase3, [{ rsn: "AlreadyRegistered", joined_date: "2026-01-01" }]);
     check(
       "a member's Discord link is backfilled onto their row even when their RSN didn't change this upload",
       updates3.some((u) => u.id === 3 && u.patch.user_id === "discord-99")
@@ -327,7 +327,7 @@ function makeFakeSupabase(tables) {
       }),
     });
 
-    await bot.importRosterRows(fakeSupabase4, [{ rsn: "NoMigrationYet", joined_date: "2026-01-01" }, { rsn: "BrandNewOnMigrationlessDb", joined_date: "2026-01-01" }]);
+    await bot.reconcileClanMembers(fakeSupabase4, [{ rsn: "NoMigrationYet", joined_date: "2026-01-01" }, { rsn: "BrandNewOnMigrationlessDb", joined_date: "2026-01-01" }]);
     check(
       "before the user_id migration runs, a new member's insert payload never references the column",
       inserts4.length === 1 && !Object.prototype.hasOwnProperty.call(inserts4[0], "user_id")
@@ -347,7 +347,7 @@ function makeFakeSupabase(tables) {
       }),
       hm_members: makeTable({ select: async () => ({ data: [{ rsn: "Current", user_id: "u1" }], error: null }) }),
     });
-    const result = await bot.importRosterRows(db, [{ rsn: "Current", joined_date: "2026-11-15" }]);
+    const result = await bot.reconcileClanMembers(db, [{ rsn: "Current", joined_date: "2026-11-15" }]);
     check("conflicting exact and linked records deferred without writes", result.ok && result.departuresDeferred && writes.length === 0);
   }
   // Failed presence update must prevent all later departure writes.
@@ -360,7 +360,7 @@ function makeFakeSupabase(tables) {
       ], error: null }),
       update: async (q) => { writes.push(q); return { error: { message: "database unavailable" } }; },
     }) });
-    const result = await bot.importRosterRows(db, [{ rsn: "Present", joined_date: "2026-11-15" }]);
+    const result = await bot.reconcileClanMembers(db, [{ rsn: "Present", joined_date: "2026-11-15" }]);
     check("write errors stop departure processing", !result.ok && writes.length === 1 && writes[0].eqVal === 1);
   }
 
@@ -381,13 +381,13 @@ function makeFakeSupabase(tables) {
       insert: async ({ row }) => { inserts++; members.push({ id: 100 + inserts, ...row }); return { error: null }; },
     }) });
     const rows = ["Bosh OG", "mewtantabish", "PhyntomKurse", "New Arrival"].map(rsn => ({ rsn, joined_date: "2026-11-15" }));
-    const result = await bot.importRosterRows(db, rows);
+    const result = await bot.reconcileClanMembers(db, rows);
     check("normal turnover import succeeds without deferral", result.ok && !result.departuresDeferred);
     check("all exact-name members reactivate", members.slice(0, 3).every(m => m.active));
     check("XP and alert pointers preserved for cleanup", members.slice(0, 3).every(m => m.bonus_xp === 2100 && m.pending_alert_type === "member_left"));
     check("absent old record becomes inactive", !members[3].active);
     check("new arrival is added", inserts === 1 && result.added.includes("New Arrival"));
-    const retry = await bot.importRosterRows(db, rows);
+    const retry = await bot.reconcileClanMembers(db, rows);
     check("repeat does not duplicate arrivals or departures", !retry.departuresDeferred && retry.markedLeft.length === 0 && inserts === 1);
   }
 
@@ -406,11 +406,11 @@ function makeFakeSupabase(tables) {
     const names = ["DH8", "m00tastic96", "mental cel", "spuff y"];
     const rows = [...members.slice(0, 38).map(m => ({ rsn: m.rsn, joined_date: m.joined_date })),
       ...names.map(rsn => ({ rsn, joined_date: "2026-12-01" }))];
-    const result = await bot.importRosterRows(db, rows);
+    const result = await bot.reconcileClanMembers(db, rows);
     check("four recent arrivals import without identity review", result.ok && !result.departuresDeferred && result.added.length === 4);
     check("active chart input is exactly 42 members", members.filter(m => m.active).length === 42);
     check("missing member goes to departure review without losing XP", !members[38].active && members[38].bonus_xp === 500 && members[38].left_confirmed === false);
-    const retry = await bot.importRosterRows(db, rows);
+    const retry = await bot.reconcileClanMembers(db, rows);
     check("42-member reupload is idempotent", retry.added.length === 0 && retry.markedLeft.length === 0 && members.filter(m => m.active).length === 42);
   }
 
