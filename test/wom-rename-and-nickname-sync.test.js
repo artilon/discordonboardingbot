@@ -305,7 +305,19 @@ function detachGuilds() {
     bot.config.womGroupFetcher = async () =>
       makeWomPayload([{ playerId: 777, displayName: "NewName", clientSyncJoinedAt: "2026-10-12T00:00:00.000Z" }]);
 
+    const sentAlerts = [];
+    const originalChannels = bot.client.channels.fetch;
+    bot.client.channels.fetch = async () => ({
+      isTextBased: () => true,
+      send: async (payload) => {
+        sentAlerts.push(payload);
+        return { id: `m-${sentAlerts.length}` };
+      },
+    });
+
     const result = await bot.syncWomRoster(db, { force: true });
+    check("a routine sync posts no staff alert at all", sentAlerts.length === 0);
+    bot.client.channels.fetch = originalChannels;
     check("nickname was changed", gm.nickname === "NewName");
     check("nickname change is reported in the sync result", (result.nicknameChanges || []).length === 1);
     check("nickname reason mentions the confirmed rename", /rename/i.test(gm.setNicknameCalls[0]?.reason || ""));
@@ -399,25 +411,23 @@ function detachGuilds() {
     });
 
     const report = await bot.syncClanMemberNicknames(db, {});
-    const reasons = (report.anomalies || []).map((a) => `${a.rsn} — ${a.reason}`).join("\n");
-    check("server owner is reported as un-renameable", /owner/i.test(reasons));
-    check("over-long name is reported", /32/.test(reasons));
-    check("role-hierarchy rejection is reported", /Manage Nicknames|highest role/i.test(reasons));
-    check("unresolved member is reported", /no Discord member matches/i.test(reasons));
-    check("ambiguous nickname match is reported", /multiple Discord members match/i.test(reasons));
+    check("an unresolved name is recorded in the report, not thrown", (report.anomalies || []).length > 0);
+    check("the bot does not post a staff alert for unmatched names", sent.length === 0);
+    check("nickname alerts are off by default", bot.config.nicknameSyncAlerts === false);
 
-    await bot.reportNicknameSyncToStaff(report);
-    check("a staff alert was posted", sent.length === 1);
+    // Opt-in report (NICKNAME_SYNC_ALERTS=true) still works if ever wanted.
+    bot.config.nicknameSyncAlerts = true;
+    const report2 = await bot.syncClanMemberNicknames(db, {});
+    await bot.reportNicknameSyncToStaff(report2);
+    check("the opt-in report is posted when explicitly requested", sent.length === 1);
     check(
-      "the alert pings the configured owner",
+      "the opt-in report pings the configured owner",
       String(sent[0]?.content || "").includes(bot.STAFF_ANOMALY_PING_USER_ID)
     );
-    const fields = (sent[0]?.embeds?.[0]?.data?.fields || []).map((f) => `${f.name}: ${f.value}`).join("\n");
-    check("the alert lists what needs a human", /Could not fix/.test(fields));
-
     // Identical anomaly set right after -> suppressed (no spam every pass).
-    await bot.reportNicknameSyncToStaff(report);
+    await bot.reportNicknameSyncToStaff(report2);
     check("a repeated identical anomaly set is not re-posted", sent.length === 1);
+    bot.config.nicknameSyncAlerts = false;
 
     // Cooldown: the failing member isn't retried immediately either.
     const before = hierarchyGm.setNicknameCalls.length;

@@ -65,14 +65,23 @@ Only the clan's own server is touched: the guild is resolved from the Staff
 Alert channel (or `NICKNAME_SYNC_GUILD_ID`), so a bot that also sits in another
 server can't start renaming people there.
 
-**Anything the bot can't fix is reported, not swallowed.** Missing/ambiguous
-Discord match, role-hierarchy or missing-permission rejection, server owners
-(Discord never lets a bot rename them) and names over Discord's 32-character
-nickname limit are posted to Staff Alerts, pinging the owner
-(`STAFF_ANOMALY_PING_USER_ID`, defaulting to the server-logs owner). The same
-alert lists the nicknames that were changed in that pass. A member that fails is
-not retried for `NICKNAME_RETRY_COOLDOWN_MS`, and an identical anomaly set is
-not re-posted for `NICKNAME_ANOMALY_REPEAT_MS`.
+**Names the bot can't match are skipped quietly.** Most of them are alts or clan
+members who aren't in the Discord server, so they are not an error and are not
+alerts: the pass records them in its report, logs a single `[WomSync] Nickname
+sync: X updated, Y skipped, Z queued` line, and moves on. Staff Alerts stays
+reserved for **rank-ups and departures** only.
+
+That includes missing/ambiguous Discord matches, role-hierarchy or
+missing-permission rejections, server owners (Discord never lets a bot rename
+them) and names over Discord's 32-character nickname limit. A member that fails
+isn't retried for `NICKNAME_RETRY_COOLDOWN_MS`, and the manual
+**Sync from Wise Old Man** result shows only a count ("Names with no Discord
+match (skipped)").
+
+If you ever want a running report in Staff Alerts again, set
+`NICKNAME_SYNC_ALERTS=true`: it posts the same changes/anomalies summary and
+pings `STAFF_ANOMALY_PING_USER_ID` (default: the server-logs owner), suppressing
+an identical set for `NICKNAME_ANOMALY_REPEAT_MS`.
 
 Discord throttles nickname edits far more tightly than other endpoints, so each
 pass applies at most `NICKNAME_SYNC_MAX_PER_PASS` changes (default 5), spaces
@@ -150,7 +159,8 @@ drop table if exists public.roster_upload;
 | `NICKNAME_SYNC_MAX_PER_PASS` | `5` | Nickname edits per sync pass (Discord rate limits are strict). |
 | `NICKNAME_SYNC_SPACING_MS` | `2000` | Delay between nickname edits inside a pass. |
 | `NICKNAME_RETRY_COOLDOWN_MS` | `6h` | How long before a member the bot couldn't rename is retried. |
-| `NICKNAME_ANOMALY_REPEAT_MS` | `6h` | How long an identical anomaly report is suppressed. |
+| `NICKNAME_ANOMALY_REPEAT_MS` | `6h` | How long an identical opt-in anomaly report is suppressed. |
+| `NICKNAME_SYNC_ALERTS` | off | Post nickname/rename anomalies to Staff Alerts (off — that channel is for rank-ups and departures). |
 
 Polling cost is ~48 requests/day at the 30-minute cadence, far inside the
 unauthenticated limits. Only the public read endpoint is used — the bot never
