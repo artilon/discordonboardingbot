@@ -97,6 +97,22 @@ create table if not exists public.wom_group_members (
 
 create index if not exists idx_wom_group_members_rsn on public.wom_group_members (lower(rsn));
 
+-- Every in-game name a WOM player has been seen under. `player_id` is WOM's
+-- stable RuneScape-account id, so two rows with the same player_id but
+-- different rsn values are a CONFIRMED rename — that is what lets the bot move
+-- tenure XP, Honour Marks XP and the Discord nickname to the new name instead
+-- of treating it as one member leaving and a stranger joining.
+create table if not exists public.wom_player_name_history (
+  group_id bigint not null,
+  player_id bigint not null,
+  rsn text not null,
+  first_seen_at timestamptz not null default now(),
+  last_seen_at timestamptz not null default now(),
+  primary key (group_id, player_id, rsn)
+);
+
+create index if not exists idx_wom_player_name_history_rsn on public.wom_player_name_history (lower(rsn));
+
 create table if not exists public.wom_sync_state (
   id integer primary key check (id = 1),
   group_id bigint not null,
@@ -106,8 +122,19 @@ create table if not exists public.wom_sync_state (
   last_error text,
   last_added_count integer not null default 0,
   last_left_count integer not null default 0,
+  last_renamed_count integer not null default 0,
+  last_nickname_sync_at timestamptz,
+  last_nickname_changes integer not null default 0,
+  last_nickname_anomalies integer not null default 0,
   updated_at timestamptz not null default now()
 );
+
+-- Existing databases created wom_sync_state before rename/nickname tracking,
+-- so add the newer columns in place (idempotent).
+alter table public.wom_sync_state add column if not exists last_renamed_count integer not null default 0;
+alter table public.wom_sync_state add column if not exists last_nickname_sync_at timestamptz;
+alter table public.wom_sync_state add column if not exists last_nickname_changes integer not null default 0;
+alter table public.wom_sync_state add column if not exists last_nickname_anomalies integer not null default 0;
 
 -- 3. Audit log table for XP awards, rank-ups, and clan departures
 create table if not exists public.xp_rank_logs (
@@ -280,6 +307,7 @@ create index if not exists idx_recruitment_drive_submissions_recruiter on public
 -- Disable RLS so the bot can read/write freely
 alter table public.clan_members disable row level security;
 alter table public.wom_group_members disable row level security;
+alter table public.wom_player_name_history disable row level security;
 alter table public.wom_sync_state disable row level security;
 alter table public.xp_rank_logs disable row level security;
 alter table public.clan_growth_history disable row level security;

@@ -33,6 +33,52 @@ plugin's "Update group" button), and the bot mirrors whatever the group says.
 4. **Refresh** — the permanent Rank List / Growth Chart message is rebuilt in
    the same pass, so joins, departures and renames show up there too.
 
+### In-game name changes (renames) and server nicknames
+
+Wise Old Man's `playerId` is the stable RuneScape-account id behind a
+membership, so **the same `playerId` returning under a different display name
+is a confirmed in-game rename** — no honour-system registration and no manual
+matching required.
+
+On a confirmed rename the bot, in one pass:
+
+1. **Moves the member's `clan_members` row** to the new name. Tenure XP, bonus
+   XP and weekly/monthly/yearly award counters carry over, and the old name is
+   never marked as "left".
+2. **Records the old name** in `public.wom_player_name_history`
+   (`group_id, player_id, rsn, first_seen_at, last_seen_at`), so every name a
+   player has held is auditable even if the rename happened between two distant
+   syncs.
+3. **Re-points queued Honour Marks XP** in `pending_rank_xp` from the old RSN to
+   the new one, and updates `hm_members.rsn` for the linked Discord account, so
+   Honour Marks displays and any RSN-keyed path stay correct.
+4. **Sets their Discord server nickname** to the new in-game name.
+
+Separately, every active clan member's nickname is enforced to match their
+in-game name — **no exemptions, staff and leaders included**. The pass only
+calls Discord for names that are actually wrong, so steady state costs nothing.
+Members are matched, in order, by linked Discord account (`clan_members.user_id`
+or the Honour Marks link), by a nickname already equal to the in-game name, or
+by the *previous* in-game name that a rename just confirmed.
+
+Only the clan's own server is touched: the guild is resolved from the Staff
+Alert channel (or `NICKNAME_SYNC_GUILD_ID`), so a bot that also sits in another
+server can't start renaming people there.
+
+**Anything the bot can't fix is reported, not swallowed.** Missing/ambiguous
+Discord match, role-hierarchy or missing-permission rejection, server owners
+(Discord never lets a bot rename them) and names over Discord's 32-character
+nickname limit are posted to Staff Alerts, pinging the owner
+(`STAFF_ANOMALY_PING_USER_ID`, defaulting to the server-logs owner). The same
+alert lists the nicknames that were changed in that pass. A member that fails is
+not retried for `NICKNAME_RETRY_COOLDOWN_MS`, and an identical anomaly set is
+not re-posted for `NICKNAME_ANOMALY_REPEAT_MS`.
+
+Discord throttles nickname edits far more tightly than other endpoints, so each
+pass applies at most `NICKNAME_SYNC_MAX_PER_PASS` changes (default 5), spaces
+them out, and stops immediately on a 429 with a backoff — the rest stay queued
+for later passes and are counted in the alert footer / sync result.
+
 ### Joined dates
 
 `clientSyncJoinedAt` (the in-game clan join date WOM records when a leader
@@ -78,7 +124,10 @@ deleted from each guild on startup.
 Run the Wise Old Man section of `supabase_schema.sql` (it is idempotent):
 
 - `public.wom_group_members` — the mirror.
-- `public.wom_sync_state` — one-row sync status.
+- `public.wom_player_name_history` — every in-game name each WOM player has been
+  seen under (this is what proves a rename).
+- `public.wom_sync_state` — one-row sync status, including
+  `last_renamed_count`, `last_nickname_changes` and `last_nickname_anomalies`.
 
 The retired `public.roster_upload` table is no longer created or read. Existing
 databases can drop it once the WOM sync has run cleanly:
@@ -96,12 +145,25 @@ drop table if exists public.roster_upload;
 | `WOM_API_KEY` | — | Sent as `x-api-key`; raises the rate limit from 20/min, 500/hr, 3,000/day to 100/min, 20,000/day. |
 | `WOM_USER_AGENT` | `Heimdall-Discord-Bot` | Sent as `User-Agent` (WOM expects one). |
 | `WOM_ALLOW_MASS_DEPARTURES` | unset | Bypass the mass-departure guard for one genuine mass exit. |
+| `STAFF_ANOMALY_PING_USER_ID` | server-logs owner | Who gets pinged when the sync needs a human. |
+| `NICKNAME_SYNC_GUILD_ID` | auto (Staff Alert channel's guild) | Server whose nicknames are enforced. |
+| `NICKNAME_SYNC_MAX_PER_PASS` | `5` | Nickname edits per sync pass (Discord rate limits are strict). |
+| `NICKNAME_SYNC_SPACING_MS` | `2000` | Delay between nickname edits inside a pass. |
+| `NICKNAME_RETRY_COOLDOWN_MS` | `6h` | How long before a member the bot couldn't rename is retried. |
+| `NICKNAME_ANOMALY_REPEAT_MS` | `6h` | How long an identical anomaly report is suppressed. |
 
 Polling cost is ~48 requests/day at the 30-minute cadence, far inside the
 unauthenticated limits. Only the public read endpoint is used — the bot never
 calls the `verificationCode`-protected mutation endpoints.
 
 ## Tests
+
+`test/wom-rename-and-nickname-sync.test.js` covers confirmed renames (stable
+`playerId`), tenure/XP carry-over, collision deferral, `pending_rank_xp`
+rewrites, `hm_members.rsn` upkeep, the name-history trail, nickname enforcement
+for every active member, resolution by old nickname for unlinked members, the
+single-server restriction, anomaly reporting with the owner ping, anomaly
+suppression/cooldowns, per-pass caps and 429 backoff.
 
 `test/wom-roster-sync.test.js` covers membership mapping, joined-date
 authority, the fetch/validation contract (including `memberCount` mismatches,
